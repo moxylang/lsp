@@ -1,0 +1,223 @@
+// the server end to end: JSON-RPC messages in, replies out
+
+#include "harness.mxy"
+
+static string shapes = "/// A point in the plane.\nstruct Point { double x; double y; }\n\nenum Shape {\n    Circle(double r),\n    Rect(double w, double h),\n    Empty\n}\n\nstruct Pair<A, B> { A first; B second; }\n\nimpl Point {\n    /// The distance from the origin.\n    double len() { return self.x + self.y; }\n    static Point at(double x, double y) { return Point{ .x = x, .y = y }; }\n}\n\nnamespace geo {\n    double sq(double v) { return v * v; }\n}\n\ninterface Named {\n    string name();\n    string greet() { return \"hi \" + self.name(); }\n}\n\nimpl Named for Point {\n    string name() { return \"point\"; }\n}\n\nref struct Node { string name; Node? parent; Node[] kids; }\n\nResult<int> parse_age(string s) {\n    return Ok(1);\n}\n";
+
+static string prog = "#include \"std/io.mxy\"\n#include \"shapes.mxy\"\n\n#define LIMIT 10\n\ndouble area(Shape s) {\n    match s {\n        Shape::Circle(r) => return 3.14 * r * r,\n        Rect(w, h) => return w * h,\n        Empty => return 0,\n    }\n}\n\nvoid main(string[] args) {\n    auto p = Point::at(1, 2);\n    Point q = Point{ .x = 3, .y = 4 };\n    double d = p.len() + q.x;\n    auto names = [\"a\", \"b\"];\n    for i, n in names { print(i, n.upper()); }\n    map[string, Point] pts = { \"o\": p };\n    for k, v in pts { print(k, v.y); }\n    Pair<int, string> pr = Pair<int, string>{ .first = 1, .second = \"x\" };\n    string sec = pr.second.trim();\n    Node root = Node{ .name = \"root\", .parent = null, .kids = [] };\n    string nm = root.kids[0].parent?.name ?? \"none\";\n    match parse_age(\"42\") {\n        Ok(a) => print(\"age\", a),\n        Err(e) => print(\"error:\", e.len),\n    }\n    int[] xs = [1, 2, 3];\n    int[] big = xs.filter((int x) => x > LIMIT);\n    print(geo::sq(d), area(Shape::Rect(2.0, 3.0)), sec, nm, big, q.greet());\n    string text = read_file(\"x\").unwrap_or(\"\");\n    print(text.len);\n}\n";
+
+void setup() {
+    fresh();
+    put("shapes.mxy", shapes);
+    open_file("main.mxy", prog);
+}
+
+test "initialize advertises what the server does" {
+    store_reset();
+    st.testing = true;
+    Json r = request("initialize", jo({ "capabilities": jo({}) }));
+    Json? caps = r.get("capabilities");
+    for name in ["hoverProvider", "completionProvider", "definitionProvider", "referencesProvider", "renameProvider", "documentSymbolProvider", "semanticTokensProvider", "inlayHintProvider", "codeActionProvider", "documentFormattingProvider", "signatureHelpProvider", "foldingRangeProvider"] {
+        if (jget(caps, name) == null) panic("missing capability \(name)");
+    }
+    assert_eq_str(jstr(jget(r.get("serverInfo"), "name")), "moxylsp");
+}
+
+test "hover: declarations, members, locals and built-ins" {
+    setup();
+    assert_contains(hover_text("main.mxy", "len() + q"), "double len()");
+    assert_contains(hover_text("main.mxy", "len() + q"), "The distance from the origin.");
+    assert_contains(hover_text("main.mxy", "len() + q"), "Declared in `shapes.mxy`");
+    assert_contains(hover_text("main.mxy", "at(1, 2)"), "static Point at(double x, double y)");
+    assert_contains(hover_text("main.mxy", "Point q"), "struct Point {\n    double x;\n    double y;\n}");
+    assert_contains(hover_text("main.mxy", "Point q"), "A point in the plane.");
+    assert_contains(hover_text("main.mxy", "p = Point"), "Point p");
+    assert_contains(hover_text("main.mxy", "names = ["), "string[] names");
+    assert_contains(hover_text("main.mxy", "n.upper"), "string n");
+    assert_contains(hover_text("main.mxy", "upper()"), "string upper()");
+    assert_contains(hover_text("main.mxy", "v.y"), "Point v");
+    assert_contains(hover_text("main.mxy", "second.trim"), "B second");
+    assert_contains(hover_text("main.mxy", "second.trim"), "Field of `Pair`");
+    assert_contains(hover_text("main.mxy", "name ?? "), "string name");
+    assert_contains(hover_text("main.mxy", "e.len"), "string e");
+    assert_contains(hover_text("main.mxy", "a),"), "int a");
+    assert_contains(hover_text("main.mxy", "r * r"), "double r");
+    assert_contains(hover_text("main.mxy", "LIMIT);"), "#define LIMIT 10");
+    assert_contains(hover_text("main.mxy", "read_file"), "Result<string> read_file(string path)");
+    assert_contains(hover_text("main.mxy", "sq(d)"), "double geo::sq(double v)");
+    assert_contains(hover_text("main.mxy", "greet()"), "string greet()");
+    assert_contains(hover_text("main.mxy", "match s"), "match value");
+    assert_contains(hover_text("main.mxy", "print(i"), "void print(values...)");
+    done();
+}
+
+test "go to definition: across files, into the standard library, and includes" {
+    setup();
+    assert_eq_str(places(request("textDocument/definition", at("main.mxy", "area(Shape::Rect", 1, 0))).join(" "), "main.mxy:5:7");
+    assert_eq_str(places(request("textDocument/definition", at("main.mxy", "Rect(2.0", 1, 0))).join(" "), "shapes.mxy:5:4");
+    assert_eq_str(places(request("textDocument/definition", at("main.mxy", "p.len", 1, 0))).join(" "), "main.mxy:14:9");
+    assert_eq_str(places(request("textDocument/definition", at("main.mxy", "shapes.mxy", 1, 0))).join(" "), "shapes.mxy:0:0");
+    assert_eq_str(places(request("textDocument/typeDefinition", at("main.mxy", "pts =", 1, 0))).join(" "), "shapes.mxy:1:7");
+    Json std = request("textDocument/definition", at("main.mxy", "read_file", 1, 0));
+    string uri = jstr(jarr(std)[0].get("uri"));
+    assert_true(uri.ends_with("/std/io.mxy"));
+    assert_true(fs::is_file(uri_to_path(uri)));
+    done();
+}
+
+test "references and highlights" {
+    setup();
+    Json params = at("main.mxy", "p = Point", 1, 0);
+    map[string, Json] with_decl = params.as_obj()!;
+    with_decl["context"] = jo({ "includeDeclaration": jb(true) });
+    assert_eq_str(places(request("textDocument/references", jo(with_decl))).join(" "), "main.mxy:14:9 main.mxy:16:15 main.mxy:19:36");
+    map[string, Json] field = at("shapes.mxy", "y; }", 1, 0).as_obj()!;
+    field["context"] = jo({ "includeDeclaration": jb(false) });
+    assert_eq_str(places(request("textDocument/references", jo(field))).join(" "), "main.mxy:15:30 main.mxy:20:33 shapes.mxy:13:40 shapes.mxy:14:65");
+    // an interface method and the method that implements it are one name
+    map[string, Json] iface = at("shapes.mxy", "name();", 1, 0).as_obj()!;
+    iface["context"] = jo({ "includeDeclaration": jb(true) });
+    assert_eq_str(places(request("textDocument/references", jo(iface))).join(" "), "shapes.mxy:22:11 shapes.mxy:23:41 shapes.mxy:27:11");
+    assert_eq_int(jarr(request("textDocument/documentHighlight", at("main.mxy", "q.x", 1, 0))).len, 3);
+    done();
+}
+
+test "rename: a field everywhere, and what cannot be renamed" {
+    setup();
+    map[string, Json] params = at("main.mxy", "second.trim", 1, 0).as_obj()!;
+    params["newName"] = js("other");
+    Json edit = request("textDocument/rename", jo(params));
+    Json? changes = edit.get("changes");
+    assert_eq_int(jarr(jget(changes, uri_of("main.mxy"))).len, 2);
+    assert_eq_int(jarr(jget(changes, uri_of("shapes.mxy"))).len, 1);
+    map[string, Json] builtin = at("main.mxy", "upper", 1, 0).as_obj()!;
+    builtin["newName"] = js("loud");
+    assert_contains(jstr(request("textDocument/rename", jo(builtin)).get("message")), "built into the language");
+    map[string, Json] std = at("main.mxy", "read_file", 1, 0).as_obj()!;
+    std["newName"] = js("slurp");
+    assert_contains(jstr(request("textDocument/rename", jo(std)).get("message")), "standard library");
+    map[string, Json] bad = at("main.mxy", "sec =", 1, 0).as_obj()!;
+    bad["newName"] = js("not a name");
+    assert_contains(jstr(request("textDocument/rename", jo(bad)).get("message")), "not a valid name");
+    assert_eq_str(jstr(request("textDocument/prepareRename", at("main.mxy", "sec =", 1, 0)).get("placeholder")), "sec");
+    done();
+}
+
+// the document with `typed` put on a line of its own before the last print, and the completions after it
+string[] complete_typed(string typed) {
+    string text = prog.replace("    print(text.len);", "    \(typed)\n    print(text.len);");
+    handle_message(json_emit(jo({ "jsonrpc": js("2.0"), "method": js("textDocument/didChange"), "params": jo({ "textDocument": jo({ "uri": js(uri_of("main.mxy")), "version": ji(2) }), "contentChanges": ja([jo({ "text": js(text) })]) }) })));
+    put("main.mxy", text);
+    string[] out = completions("main.mxy", "    \(typed)\n    print(text.len);".slice(0, typed.len + 4));
+    put("main.mxy", prog);
+    return out;
+}
+
+test "completion: members, paths, locals and includes" {
+    setup();
+    assert_eq_str(complete_typed("q.").join(" "), "x y len name greet");
+    string[] strs = complete_typed("pr.second.");
+    assert_has(strs, "trim");
+    assert_has(strs, "split");
+    assert_lacks(strs, "push");
+    assert_eq_str(complete_typed("pr.second.tr").join(" "), "trim");
+    string[] lists = complete_typed("xs.");
+    assert_has(lists, "push");
+    assert_has(lists, "filter");
+    assert_eq_str(complete_typed("Shape::").join(" "), "Circle Rect Empty");
+    assert_eq_str(complete_typed("Point::").join(" "), "at");
+    assert_eq_str(complete_typed("geo::").join(" "), "sq");
+    assert_eq_str(complete_typed("root.kids[0].").join(" "), "name parent kids");
+    assert_eq_str(complete_typed("Point z = Point{ .").join(" "), "x y");
+    string[] general = complete_typed("pa");
+    assert_has(general, "parse_age");
+    assert_has(general, "panic");
+    assert_lacks(general, "print");
+    string[] locals = complete_typed("na");
+    assert_has(locals, "names");
+    assert_has(locals, "namespace");
+    assert_has(complete_typed("rea"), "read_file");
+    assert_eq_int(complete_typed("// a comment na").len, 0);
+    assert_eq_int(complete_typed("string z = \"na").len, 0);
+    done();
+}
+
+test "completion: include paths" {
+    fresh();
+    put("lib/util.mxy", "int one() { return 1; }\n");
+    open_file("main.mxy", "#include \"std/js\n#include \"li\n");
+    assert_eq_str(completions("main.mxy", "std/js").join(" "), "std/json.mxy std/jsonemit.mxy std/jsonmap.mxy std/jsonparse.mxy std/jsonvalue.mxy");
+    assert_eq_str(completions("main.mxy", "\"li").join(" "), "lib/");
+    done();
+}
+
+test "signature help counts the arguments before the cursor" {
+    setup();
+    Json r = request("textDocument/signatureHelp", at("main.mxy", "at(1, 2)", 1, 6));
+    Json sig = jarr(r.get("signatures"))[0];
+    assert_eq_str(jstr(sig.get("label")), "static Point at(double x, double y)");
+    assert_eq_int(jint(r.get("activeParameter")), 1);
+    Json b = request("textDocument/signatureHelp", at("main.mxy", "unwrap_or(", 1, 10));
+    assert_eq_str(jstr(jarr(b.get("signatures"))[0].get("label")), "string unwrap_or(string fallback)");
+    assert_true(request("textDocument/signatureHelp", at("main.mxy", "double d", 1, 0)).is_null());
+    done();
+}
+
+test "document symbols nest members under their types" {
+    setup();
+    Json[] syms = jarr(request("textDocument/documentSymbol", doc("shapes.mxy")));
+    string[] names = [];
+    for s in syms { names.push("\(jstr(s.get("name")))/\(jarr(s.get("children")).len)"); }
+    assert_eq_str(names.join(" "), "Point/2 Shape/3 Pair/2 impl Point/2 geo/1 Named/2 impl Named for Point/1 Node/3 parse_age/0");
+    string[] found = [];
+    for s in jarr(request("workspace/symbol", jo({ "query": js("pa") }))) { found.push(jstr(s.get("name"))); }
+    assert_has(found, "parse_age");
+    assert_has(found, "Pair");
+    done();
+}
+
+test "semantic tokens, folding ranges, links and inlay hints" {
+    setup();
+    Json[] data = jarr(jget(request("textDocument/semanticTokens/full", doc("main.mxy")), "data"));
+    assert_true(data.len > 300 && data.len % 5 == 0);
+    // the first token: `LIMIT` is inside a directive, so `area` on line 5 comes first, a function being declared
+    assert_eq_str("\(jint(data[0])) \(jint(data[1])) \(jint(data[2])) \(jint(data[3])) \(jint(data[4]))", "5 7 4 10 1");
+    assert_true(jarr(request("textDocument/foldingRange", doc("main.mxy"))).len >= 4);
+    Json[] links = jarr(request("textDocument/documentLink", doc("main.mxy")));
+    assert_eq_int(links.len, 2);
+    assert_true(jstr(links[1].get("target")).ends_with("/shapes.mxy"));
+    done();
+}
+
+test "incremental edits keep the text in step" {
+    fresh();
+    open_file("a.mxy", "int one() { return 1; }\nvoid main() {\n    int x = one();\n}\n");
+    Json change = jo({ "range": jo({ "start": jo({ "line": ji(0), "character": ji(4) }), "end": jo({ "line": ji(0), "character": ji(7) }) }), "text": js("uno") });
+    Json second = jo({ "range": jo({ "start": jo({ "line": ji(2), "character": ji(12) }), "end": jo({ "line": ji(2), "character": ji(15) }) }), "text": js("uno") });
+    handle_message(json_emit(jo({ "jsonrpc": js("2.0"), "method": js("textDocument/didChange"), "params": jo({ "textDocument": jo({ "uri": js(uri_of("a.mxy")), "version": ji(2) }), "contentChanges": ja([change, second]) }) })));
+    Unit u = unit_of_uri(uri_of("a.mxy"))!;
+    assert_eq_str(u.text, "int uno() { return 1; }\nvoid main() {\n    int x = uno();\n}\n");
+    put("a.mxy", u.text);
+    assert_contains(hover_text("a.mxy", "uno();"), "int uno()");
+    done();
+}
+
+test "a closed file falls back to what is on disk" {
+    setup();
+    handle_message(json_emit(jo({ "jsonrpc": js("2.0"), "method": js("textDocument/didClose"), "params": doc("main.mxy") })));
+    Unit u = unit_of_uri(uri_of("main.mxy"))!;
+    assert_false(u.open);
+    assert_eq_str(u.text, prog);
+    assert_contains(st.sent.last(), "\"diagnostics\":[]");
+    done();
+}
+
+test "unknown requests get an error, unknown notifications nothing" {
+    fresh();
+    assert_eq_int(jint(request("moxy/nothing", jo({})).get("code")), -32601);
+    st.sent = [];
+    handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":1}}");
+    handle_message("not json at all");
+    assert_eq_int(st.sent.len, 0);
+    done();
+}

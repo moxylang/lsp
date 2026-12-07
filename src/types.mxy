@@ -1,0 +1,682 @@
+// types as text ("int[]", "map[string, Point]", "Result<Json, JsonError>") and the
+// type of an expression, read off the tokens: enough to know what `x.` offers and
+// which declaration a name means. The compiler stays the authority on types.
+
+#include "store.mxy"
+#include "builtins.mxy"
+#include "scope.mxy"
+
+static string[] strip_words = ["const", "static", "volatile", "extern", "weak", "unowned", "strong", "atomic", "register", "struct", "union", "enum", "dyn", "_Thread_local", "inline", "shared", "ref", "async"];
+static string[] int_words = ["int", "long", "short", "char", "unsigned", "signed", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "size_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t"];
+
+// without leading storage and qualifier words
+string ty_clean(string t0) {
+    string t = t0.trim();
+    while (true) {
+        long sp = t.find(" ");
+        if (sp <= 0 || !strip_words.contains(t.slice(0, sp))) break;
+        t = t.slice(sp + 1, t.len).trim();
+    }
+    return t;
+}
+
+string ty_unopt(string t) { return t.ends_with("?") ? t.slice(0, t.len - 1).trim() : t; }
+
+// the type whose members `.` reaches: not optional, not a pointer
+string ty_core(string t0) {
+    string t = ty_unopt(ty_clean(t0));
+    while (t.ends_with("*")) t = t.slice(0, t.len - 1).trim();
+    return ty_unopt(t);
+}
+
+// the pieces of s between each `sep` that is not inside brackets or type arguments
+string[] split_top(string s, char sep) {
+    string[] out = [];
+    int depth = 0;
+    long start = 0;
+    for i in 0..s.len {
+        char c = s[i];
+        if (c == '<' || c == '(' || c == '[' || c == '{') depth++;
+        else if (c == ')' || c == ']' || c == '}') depth--;
+        else if (c == '>' && !(i > 0 && s[i - 1] == '-')) depth--;
+        else if (c == sep && depth == 0) {
+            out.push(s.slice(start, i).trim());
+            start = i + 1;
+        }
+    }
+    string tail = s.slice(start, s.len).trim();
+    if (tail.len > 0 || out.len > 0) out.push(tail);
+    return out;
+}
+
+// the type arguments of Name<A, B> or map[K, V]
+string[] ty_args(string t) {
+    if (t.starts_with("map[") && t.ends_with("]")) return split_top(t.slice(4, t.len - 1), ',');
+    long lt = t.find("<");
+    if (lt <= 0 || !t.ends_with(">") || t.starts_with("fn")) return [];
+    return split_top(t.slice(lt + 1, t.len - 1), ',');
+}
+
+// Name of Name<A, B>
+string ty_base(string t) {
+    long lt = t.find("<");
+    if (lt <= 0 || t.starts_with("fn") || t.starts_with("map[")) return t;
+    return t.slice(0, lt).trim();
+}
+
+// t with each whole word in `names` replaced by the matching entry of `args`
+string ty_subst(string t, string[] names, string[] args) {
+    if (names.len == 0 || t.len == 0) return t;
+    string out = "";
+    long i = 0;
+    while (i < t.len) {
+        if (!word_start(byte_at(t, i))) {
+            out += string(t[i]);
+            i++;
+            continue;
+        }
+        long a = i;
+        while (word_char(byte_at(t, i))) i++;
+        string w = t.slice(a, i);
+        long k = names.index_of(w);
+        out += k >= 0 && k < args.len && args[k].len > 0 ? args[k] : w;
+    }
+    return out;
+}
+
+// the names in "<A, B: Ord>"
+string[] tparam_names(string tparams) {
+    string[] out = [];
+    if (tparams.len < 2) return out;
+    for part in split_top(tparams.slice(1, tparams.len - 1), ',') {
+        long colon = part.find(":");
+        out.push(colon >= 0 ? part.slice(0, colon).trim() : part);
+    }
+    return out;
+}
+
+// what kind of receiver a type is, and its parts
+struct TyKind {
+    string kind; // string, list, slice, map, result, future, chan, int, user
+    string t;
+    string k;
+    string v;
+    string e;
+}
+
+TyKind ty_kind(string t) {
+    TyKind k = TyKind{ .kind = "user", .t = t, .k = "", .v = "", .e = "" };
+    if (t == "string") {
+        k.kind = "string";
+        k.t = "char";
+    } else if (t.ends_with("[..]")) {
+        k.kind = "slice";
+        k.t = t.slice(0, t.len - 4);
+    } else if (t.ends_with("[]")) {
+        k.kind = "list";
+        k.t = t.slice(0, t.len - 2);
+    } else if (t.starts_with("map[")) {
+        string[] a = ty_args(t);
+        k.kind = "map";
+        k.k = a.len > 0 ? a[0] : "";
+        k.v = a.len > 1 ? a[1] : "";
+        k.t = k.k;
+    } else if (t.starts_with("Result<")) {
+        string[] a = ty_args(t);
+        k.kind = "result";
+        k.t = a.len > 0 ? a[0] : "";
+        k.e = a.len > 1 ? a[1] : "string";
+    } else if (t.starts_with("Future<") || t.starts_with("chan<")) {
+        string[] a = ty_args(t);
+        k.kind = t.starts_with("chan<") ? "chan" : "future";
+        k.t = a.len > 0 ? a[0] : "";
+    } else {
+        long sp = t.find(" ");
+        if (int_words.contains(sp > 0 ? t.slice(0, sp) : t)) k.kind = "int";
+    }
+    return k;
+}
+
+// ---- where a token is ----
+
+struct Ctx {
+    Unit u;
+    int fn; // the enclosing function in u.syms, or -1
+    int depth;
+}
+
+Ctx ctx_at(Unit u, int t) { return Ctx{ .u = u, .fn = enclosing_fn(u, t), .depth = 0 }; }
+
+Ctx deeper(Ctx c) { return Ctx{ .u = c.u, .fn = c.fn, .depth = c.depth + 1 }; }
+
+// the type `self` and `Self` mean at token t, or ""
+string self_type(Unit u, int t) {
+    int im = enclosing_kind(u, t, SK::Impl);
+    if (im >= 0) {
+        Sym s = u.syms[im];
+        return s.name.contains("<") || s.name.contains("[") ? s.name : type_scope(s.scope, s.name);
+    }
+    int a = enclosing_kind(u, t, SK::Actor);
+    if (a < 0) a = enclosing_kind(u, t, SK::Iface);
+    if (a >= 0) return qualify(u.syms[a].scope, u.syms[a].name);
+    return "";
+}
+
+// declarations in the unit itself come first, then those its includes reach, then the rest
+Ref[] ranked(Unit u, Ref[] rs) {
+    if (rs.len < 2) return rs;
+    int[] reach = closure(u);
+    Ref[] own = [];
+    Ref[] near = [];
+    Ref[] far = [];
+    for r in rs {
+        if (r.unit == u.id) own.push(r);
+        else if (reach.contains(r.unit)) near.push(r);
+        else far.push(r);
+    }
+    if (own.len > 0) return own + near;
+    return near.len > 0 ? near : far;
+}
+
+// the type declarations a (possibly qualified) name can mean
+Ref[] find_types(string name) {
+    Ref[] exact = [];
+    Ref[] loose = [];
+    string base = last_part(name);
+    for r in named(base) {
+        Sym s = sym_of(r);
+        if (!is_type_kind(s.kind)) continue;
+        if (qualify(s.scope, s.name) == name) exact.push(r);
+        else loose.push(r);
+    }
+    return exact.len > 0 ? exact : loose;
+}
+
+bool uses_ns(Unit u, string scope) {
+    for w in u.usings {
+        if (w == scope || scope.ends_with("::" + w)) return true;
+    }
+    return false;
+}
+
+// the declarations `qual::name` (or a bare `name`) can mean at token t
+Ref[] lookup_path(Unit u, int t, string qual, string name) {
+    Ref[] exact = [];
+    Ref[] loose = [];
+    string here = ns_at(u, t);
+    for r in named(name) {
+        Sym s = sym_of(r);
+        if (qual.len > 0) {
+            if (s.scope == qual || s.scope.ends_with("::" + qual)) exact.push(r);
+            else if (s.scope.len > 0 && last_part(s.scope) == last_part(qual)) loose.push(r);
+            continue;
+        }
+        if (is_member_kind(s.kind)) {
+            if (s.kind == SK::Variant) loose.push(r);
+            continue;
+        }
+        if (s.scope.len == 0 || s.scope == here || here.starts_with(s.scope + "::") || uses_ns(u, s.scope)) exact.push(r);
+    }
+    return ranked(u, exact.len > 0 ? exact : loose);
+}
+
+// the interfaces a type parameter is bound by, where token `at` is
+string[] bounds_of(Ctx c, string t, int at) {
+    string[] out = [];
+    if (!is_word(t)) return out;
+    string[] lists = [];
+    if (c.fn >= 0) lists.push(c.u.syms[c.fn].tparams);
+    int im = enclosing_kind(c.u, at, SK::Impl);
+    if (im >= 0) lists.push(c.u.syms[im].tparams);
+    for tp in lists {
+        if (tp.len < 2) continue;
+        for part in split_top(tp.slice(1, tp.len - 1), ',') {
+            long colon = part.find(":");
+            if (colon < 0 || part.slice(0, colon).trim() != t) continue;
+            for b in split_top(part.slice(colon + 1, part.len), '+') { out.push(ty_base(b)); }
+        }
+    }
+    return out;
+}
+
+// ---- members ----
+
+struct Mem {
+    bool ok;
+    bool builtin;
+    string type;
+    Ref ref;
+    string sig;
+    string doc;
+}
+
+Mem no_member() { return Mem{ .ok = false, .builtin = false, .type = "", .ref = Ref{ .unit = -1, .sym = -1 }, .sig = "", .doc = "" }; }
+
+// a declared member as seen through a receiver of type `recv`
+Mem mem_of(Ref r, string recv) {
+    Sym s = sym_of(r);
+    string type = s.type;
+    if (s.kind == SK::Variant) {
+        type = recv;
+    } else {
+        string[] args = ty_args(recv);
+        if (args.len > 0) {
+            for tr in find_types(ty_base(recv)) {
+                Sym ts = sym_of(tr);
+                if (ts.tparams.len == 0) continue;
+                type = ty_subst(type, tparam_names(ts.tparams), args);
+                break;
+            }
+        }
+        type = ty_subst(type, ["Self"], [recv]);
+        if (s.kind == SK::Method && s.head.contains("async")) type = "Future<" + type + ">";
+    }
+    return Mem{ .ok = true, .builtin = false, .type = type, .ref = r, .sig = "", .doc = "" };
+}
+
+// the member `name` of a value of type t0: a field, a method, a variant, or a built-in method
+Mem member(Ctx c, string t0, string name, int at) {
+    string t = ty_core(t0);
+    if (t.len == 0 || c.depth > 12) return no_member();
+    TyKind k = ty_kind(t);
+    string base = k.kind == "user" ? ty_base(t) : t;
+    Ref[] cands = named(name);
+    int best = -1;
+    for i, r in cands {
+        Sym s = sym_of(r);
+        if (!is_member_kind(s.kind)) continue;
+        if (s.scope == base) {
+            best = (int)i;
+            break;
+        }
+        if (best < 0 && k.kind == "user" && last_part(s.scope) == last_part(base)) best = (int)i;
+    }
+    if (best >= 0) return mem_of(cands[best], t);
+    if (k.kind != "user") {
+        Builtin? b = find_builtin_method(k.kind, name);
+        if (b == null) return no_member();
+        string[] names = ["T", "K", "V", "E"];
+        string[] args = [k.t, k.k, k.v, k.e];
+        return Mem{ .ok = true, .builtin = true, .type = ty_subst(b.ret, names, args), .ref = Ref{ .unit = -1, .sym = -1 }, .sig = ty_subst(b.sig, names, args), .doc = b.doc };
+    }
+    // through a typedef
+    for r in find_types(base) {
+        Sym s = sym_of(r);
+        if (s.kind != SK::Alias || ty_core(s.type) == base) continue;
+        Mem m = member(Ctx{ .u = c.u, .fn = c.fn, .depth = c.depth + 4 }, s.type, name, at);
+        if (m.ok) return m;
+    }
+    // default methods of the interfaces it implements, and the bounds of a type parameter
+    string[] ifaces = bounds_of(c, base, at);
+    for r in st.names.get_or("impl " + last_part(base), []) { ifaces.push(ty_base(sym_of(r).iface)); }
+    for f in ifaces {
+        for r in cands {
+            Sym s = sym_of(r);
+            if (s.kind == SK::Method && last_part(s.scope) == last_part(f)) return mem_of(r, t);
+        }
+    }
+    return no_member();
+}
+
+// ---- expressions ----
+
+// the first token of the postfix expression that ends at token e: `a.b(c)[d]!` back to `a`
+int chain_start(Unit u, int e) {
+    int i = e;
+    int steps = 0;
+    while (steps < 400) {
+        steps++;
+        if (i <= 0) return 0;
+        Tok t = u.toks[i];
+        if (t.kind == Tk::Punct) {
+            if (t.text == ")" || t.text == "]") {
+                int o = u.close(i, -1);
+                if (o < 0) return i;
+                bool applied = o > 0 && ((u.word(o - 1) && !is_stmt_word(u.tx(o - 1))) || u.at(o - 1, ")") || u.at(o - 1, "]") || u.at(o - 1, ">"));
+                if (!applied) return o;
+                i = o - 1;
+                continue;
+            }
+            if (t.text == "}") {
+                int o = u.close(i, -1);
+                if (o > 0 && u.word(o - 1)) {
+                    i = o - 1;
+                    continue;
+                }
+                return i;
+            }
+            if (t.text == "!" || t.text == "?") {
+                i--;
+                continue;
+            }
+            if (t.text == ">") {
+                int lt = angle_open(u, i, i > 64 ? i - 64 : 0);
+                if (lt > 0 && u.word(lt - 1)) {
+                    i = lt - 1;
+                    continue;
+                }
+            }
+            return i + 1;
+        }
+        if (t.kind == Tk::Str && t.link >= 0 && t.link < i) i = t.link;
+        if (i >= 2 && (u.at(i - 1, ".") || u.at(i - 1, "?.") || u.at(i - 1, "->") || u.at(i - 1, "::"))) {
+            // a designator starts its own expression: Point{ .x = 1 }
+            if (u.at(i - 1, ".") && (u.at(i - 2, "{") || u.at(i - 2, ","))) return i;
+            i -= 2;
+            continue;
+        }
+        return i;
+    }
+    return i;
+}
+
+static string[] postfix_end = [";", ")", ",", "]", "}", ".", "?.", "!", "=>", "=="];
+
+// the last token of the postfix expression that starts at token s
+int chain_end(Unit u, int s) {
+    int i = s;
+    int n = u.n();
+    if (s >= n) return s;
+    if (u.at(i, "(") || u.at(i, "[")) {
+        i = u.close(i, i);
+    } else if (u.toks[i].kind == Tk::Str) {
+        if (u.toks[i].link > i) i = u.toks[i].link;
+    } else if (u.word(i)) {
+        while (true) {
+            if (u.at(i + 1, "<")) {
+                int g = angle_close(u, i + 1, i + 48 < n ? i + 48 : n);
+                if (g > 0 && (u.at(g + 1, "::") || u.at(g + 1, "(") || u.at(g + 1, "{"))) i = g;
+            }
+            if (u.at(i + 1, "::") && u.word(i + 2)) {
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        // a struct literal: Point{ .x = 1 }
+        if (u.at(i + 1, "{") && (u.at(i + 2, ".") || u.at(i + 2, "}")) && is_upper(byte_at(u.tx(i), 0)) && u.close(i + 1, -1) > 0) i = u.close(i + 1, i);
+    }
+    while (i + 1 < n) {
+        string nx = u.tx(i + 1);
+        if (u.toks[i + 1].kind != Tk::Punct) break;
+        if ((nx == "." || nx == "?." || nx == "->" || nx == "::") && u.word(i + 2)) {
+            i += 2;
+        } else if (nx == "(" || (nx == "[" && u.line_of(i + 1) == u.line_of(i))) {
+            int c = u.close(i + 1, -1);
+            if (c < 0) break;
+            i = c;
+        } else if (nx == "!" && u.line_of(i + 1) == u.line_of(i)) {
+            i++;
+        } else if (nx == "?" && (i + 2 >= n || postfix_end.contains(u.tx(i + 2)) || u.line_of(i + 2) != u.line_of(i + 1))) {
+            i++;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+string fn_ret(string t0) {
+    string t = ty_core(t0);
+    if (!t.starts_with("fn")) return "";
+    int depth = 0;
+    for i in 0..t.len {
+        if (t[i] == '(') depth++;
+        if (t[i] == ')') {
+            depth--;
+            if (depth == 0) {
+                string rest = t.slice(i + 1, t.len).trim();
+                return rest.starts_with("->") ? rest.slice(2, rest.len).trim() : "void";
+            }
+        }
+    }
+    return "";
+}
+
+string index_type(string t0, bool range) {
+    string t = ty_unopt(ty_clean(t0));
+    TyKind k = ty_kind(t);
+    if (k.kind == "string") return range ? "string" : "char";
+    if (k.kind == "list" || k.kind == "slice") return range ? k.t + "[..]" : k.t;
+    if (k.kind == "map") return k.v;
+    if (t.ends_with("*")) return range ? t.slice(0, t.len - 1).trim() + "[..]" : t.slice(0, t.len - 1).trim();
+    return "";
+}
+
+string expr_type(Ctx c, int s);
+string local_type(Ctx c, Local l);
+
+// the type of the postfix expression in tokens [s, e]
+string chain_type(Ctx c, int s, int e) {
+    Unit u = c.u;
+    if (s < 0 || s >= u.n() || e < s || c.depth > 12) return "";
+    Tok first = u.toks[s];
+    int i = s + 1;
+    string t = "";
+    if (first.kind == Tk::Str) {
+        t = "string";
+        i = (first.link > s ? first.link : s) + 1;
+    } else if (first.kind == Tk::Num) {
+        string n = first.text;
+        bool hex = n.starts_with("0x") || n.starts_with("0X");
+        t = !hex && (n.contains(".") || n.contains("e") || n.contains("E") || n.ends_with("f")) ? "double" : "int";
+    } else if (first.kind == Tk::Chr) {
+        t = "char";
+    } else if (u.at(s, "(")) {
+        t = expr_type(deeper(c), s + 1);
+        i = u.close(s, e) + 1;
+    } else if (u.at(s, "[")) {
+        string inner = u.at(s + 1, "]") ? "" : expr_type(deeper(c), s + 1);
+        t = inner.len > 0 ? inner + "[]" : "";
+        i = u.close(s, e) + 1;
+    } else if (first.kind == Tk::Ident) {
+        string name = first.text;
+        string qual = "";
+        string targs = "";
+        int at = s;
+        while (true) {
+            if (u.at(at + 1, "<")) {
+                int g = angle_close(u, at + 1, e + 1);
+                if (g > 0 && g <= e && (u.at(g + 1, "::") || u.at(g + 1, "(") || u.at(g + 1, "{"))) {
+                    targs = u.src(at + 1, g + 1);
+                    at = g;
+                }
+            }
+            if (at + 2 <= e && u.at(at + 1, "::") && u.word(at + 2)) {
+                qual = qualify(qual, name);
+                name = u.tx(at + 2);
+                at += 2;
+                continue;
+            }
+            break;
+        }
+        i = at + 1;
+        bool call = u.at(i, "(");
+        int li = qual.len == 0 ? find_local(locals_of(u, c.fn), name, s) : -1;
+        if (li >= 0) {
+            t = local_type(deeper(c), locals_of(u, c.fn)[li]);
+            call = false;
+        } else if (qual.len == 0 && name == "self") {
+            t = self_type(u, s);
+        } else if (qual.len == 0 && (name == "true" || name == "false")) {
+            t = "bool";
+        } else if (qual.len == 0 && (name == "chan" || name == "Result" || name == "Future" || name == "map") && targs.len > 0) {
+            t = name + targs;
+        } else {
+            if (qual == "Self") qual = ty_base(self_type(u, s));
+            Ref[] rs = lookup_path(u, s, qual, name);
+            if (rs.len > 0) {
+                Sym d = sym_of(rs[0]);
+                if (d.kind == SK::Variant) {
+                    t = d.type + (d.tparams.len == 0 ? targs : "");
+                } else if (d.kind == SK::Func || d.kind == SK::Method) {
+                    t = call ? d.type : "";
+                    if (call && d.tparams.len > 0 && targs.len > 2) t = ty_subst(t, tparam_names(d.tparams), split_top(targs.slice(1, targs.len - 1), ','));
+                    if (call && d.kind == SK::Method) t = ty_subst(t, ["Self"], [d.scope]);
+                    if (call && d.head.contains("async")) t = "Future<" + t + ">";
+                } else if (is_type_kind(d.kind)) {
+                    t = d.kind == SK::Alias && is_word(ty_core(d.type)) ? ty_core(d.type) : qualify(d.scope, d.name) + targs;
+                    if (u.at(i, "{")) i = u.close(i, e) + 1;
+                } else if (d.kind == SK::Var || d.kind == SK::Const) {
+                    t = d.type;
+                    if (ty_clean(t) == "auto" && d.body >= 0) t = expr_type(Ctx{ .u = st.units[d.unit], .fn = -1, .depth = c.depth + 2 }, d.body);
+                    call = false;
+                }
+            } else if (qual.len == 0 && name == "string" && call) {
+                t = "string";
+            }
+        }
+        if (u.at(i, "(") && i <= e) {
+            if (!call) t = fn_ret(t);
+            i = u.close(i, e) + 1;
+        }
+    }
+    while (i <= e) {
+        string op = u.tx(i);
+        if ((op == "." || op == "?." || op == "->" || op == "::") && u.word(i + 1)) {
+            Mem m = member(c, t, u.tx(i + 1), i);
+            bool call = u.at(i + 2, "(") && i + 2 <= e;
+            t = m.ok ? m.type : "";
+            if (op == "?." && t.len > 0 && !t.ends_with("?")) t = t + "?";
+            if (call) {
+                // a field that holds a closure is called for its result
+                if (m.ok && !m.builtin && sym_of(m.ref).kind == SK::Field) t = fn_ret(t);
+                i = u.close(i + 2, e) + 1;
+            } else {
+                i += 2;
+            }
+        } else if (op == "(") {
+            t = fn_ret(t);
+            i = u.close(i, e) + 1;
+        } else if (op == "[") {
+            int close = u.close(i, e);
+            bool range = false;
+            for (int k = i + 1; k < close; k++) {
+                if (u.at(k, "..") || u.at(k, "..=")) range = true;
+            }
+            t = index_type(t, range);
+            i = close + 1;
+        } else if (op == "!") {
+            t = ty_unopt(t);
+            i++;
+        } else if (op == "?") {
+            TyKind k = ty_kind(ty_clean(t));
+            t = k.kind == "result" ? k.t : ty_unopt(t);
+            i++;
+        } else if (op == "{") {
+            i = u.close(i, e) + 1;
+        } else {
+            break;
+        }
+    }
+    return t;
+}
+
+// the type of the postfix expression that ends at token e
+string type_before(Ctx c, int e) {
+    int s = chain_start(c.u, e);
+    string t = chain_type(c, s, e);
+    if (c.u.at(s - 1, "await")) {
+        TyKind k = ty_kind(ty_clean(t));
+        if (k.kind == "future") return k.t;
+    }
+    return t;
+}
+
+static string[] bool_ops = ["==", "!=", "<", ">", "<=", ">=", "&&", "||"];
+
+// the type of the expression that starts at token s
+string expr_type(Ctx c, int s) {
+    Unit u = c.u;
+    if (s < 0 || s >= u.n() || c.depth > 12) return "";
+    Ctx d = deeper(c);
+    if (u.at(s, "await")) {
+        TyKind k = ty_kind(ty_clean(expr_type(d, s + 1)));
+        return k.kind == "future" ? k.t : "";
+    }
+    if (u.at(s, "!")) return "bool";
+    if (u.at(s, "-") || u.at(s, "+") || u.at(s, "~")) return expr_type(d, s + 1);
+    if (u.at(s, "&")) {
+        string t = expr_type(d, s + 1);
+        return t.len > 0 ? t + " *" : "";
+    }
+    if (u.at(s, "*")) {
+        string t = expr_type(d, s + 1).trim();
+        return t.ends_with("*") ? t.slice(0, t.len - 1).trim() : "";
+    }
+    if (u.at(s, "(")) {
+        int close = u.close(s, -1);
+        if (close > 0 && u.at(close + 1, "=>")) return "";
+        // a cast: (T)x
+        if (close > s + 1 && type_end(u, s + 1, close) == close || (close > s + 2 && u.at(close - 1, "*") && type_end(u, s + 1, close - 1) > s + 1)) {
+            bool operand = u.word(close + 1) || u.at(close + 1, "(") || u.at(close + 1, "&") || (close + 1 < u.n() && (u.toks[close + 1].kind == Tk::Num || u.toks[close + 1].kind == Tk::Str));
+            if (operand && u.line_of(close + 1) == u.line_of(close)) return u.src(s + 1, close);
+        }
+    }
+    int e = chain_end(u, s);
+    string t = chain_type(c, s, e);
+    string nx = u.tx(e + 1);
+    if (e + 1 < u.n() && u.toks[e + 1].kind == Tk::Punct) {
+        if (bool_ops.contains(nx)) return "bool";
+        if (nx == "??") return ty_unopt(t);
+        if (nx == "?") return expr_type(d, e + 2);
+    }
+    return t;
+}
+
+// what a match pattern's binding holds, given the matched value's type
+string binding_type(Ctx c, Local l) {
+    string subject = ty_clean(expr_type(deeper(c), l.init));
+    if (l.ctor.len == 0) return subject;
+    if (l.ctor == "?") return "";
+    TyKind k = ty_kind(subject);
+    if (l.ctor == "Ok") return k.kind == "result" ? k.t : "";
+    if (l.ctor == "Err") return k.kind == "result" ? k.e : "";
+    if (l.ctor == "Some") return ty_unopt(subject);
+    if (l.ctor.starts_with("{")) {
+        long dot = last_index(l.ctor, '.');
+        Mem m = member(c, l.ctor.slice(1, dot), l.ctor.slice(dot + 1, l.ctor.len), l.tok);
+        return m.ok ? m.type : "";
+    }
+    // a variant's payload, by position
+    string vname = last_part(l.ctor);
+    string want = l.ctor.contains("::") ? l.ctor.slice(0, l.ctor.len - vname.len - 2) : ty_base(ty_unopt(subject));
+    for r in named(vname) {
+        Sym s = sym_of(r);
+        if (s.kind != SK::Variant) continue;
+        if (want.len > 0 && last_part(s.scope) != last_part(want)) continue;
+        string[] fields = split_top(s.params, ',');
+        if (l.arg >= fields.len) return "";
+        string f = fields[l.arg];
+        // "double r" is a type and a name; "double" alone is only the type
+        long sp = last_index(f, ' ');
+        string type = sp > 0 && is_word(f.slice(sp + 1, f.len)) && !type_words.contains(f.slice(sp + 1, f.len)) ? f.slice(0, sp).trim() : f;
+        string[] args = ty_args(ty_unopt(subject));
+        if (args.len > 0) {
+            for tr in find_types(s.scope) {
+                Sym ts = sym_of(tr);
+                if (ts.tparams.len > 0) type = ty_subst(type, tparam_names(ts.tparams), args);
+            }
+        }
+        return type;
+    }
+    return "";
+}
+
+string local_type(Ctx c, Local l) {
+    if (c.depth > 12) return "";
+    if (l.how == 0) return ty_clean(l.type);
+    if (l.how == 4) return binding_type(c, l);
+    if (l.init < 0) return "";
+    Unit u = c.u;
+    string t = ty_clean(expr_type(deeper(c), l.init));
+    if (l.how == 1) return t;
+    // a loop variable: what the collection holds
+    int e = chain_end(u, l.init);
+    if (u.at(e + 1, "..") || u.at(e + 1, "..=")) return t.len > 0 ? t : "int";
+    TyKind k = ty_kind(ty_unopt(t));
+    if (k.kind == "map") return l.how == 5 ? k.v : k.k;
+    if (l.how == 3) return "long";
+    if (k.kind == "list" || k.kind == "slice" || k.kind == "string" || k.kind == "chan") return k.t;
+    return "";
+}

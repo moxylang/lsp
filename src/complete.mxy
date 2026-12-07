@@ -1,0 +1,197 @@
+// completion: members after `.`, names after `::`, include paths, and otherwise
+// the locals, declarations, words and snippets that fit what is being typed
+
+#include "resolve.mxy"
+#include "rpc.mxy"
+#include "describe.mxy"
+
+ref struct Items {
+    Json[] list;
+    map[string, bool] seen;
+    string prefix;
+}
+
+bool fits(Items it, string label) {
+    if (it.prefix.len == 0) return true;
+    return label.lower().starts_with(it.prefix.lower());
+}
+
+void add_item(Items it, string label, int kind, string detail, string doc, string sort) {
+    if (it.seen.has(label) || !fits(it, label) || it.list.len >= 500) return;
+    it.seen[label] = true;
+    map[string, Json] m = { "label": js(label), "kind": ji(kind), "sortText": js(sort + label) };
+    if (detail.len > 0) m["detail"] = js(detail);
+    if (doc.len > 0) m["documentation"] = markdown(doc);
+    it.list.push(jo(m));
+}
+
+void add_sym(Items it, Ref r, string sort) {
+    Sym s = sym_of(r);
+    if (s.name.starts_with("mxy_") || s.name.starts_with("std_")) return;
+    add_item(it, s.name, completion_kind(s), sym_line(s), sym_doc(r), sort);
+}
+
+// what `.` offers on a value of type t0
+void member_items(Items it, Ctx c, string t0, int at, bool fields_only) {
+    string t = ty_core(t0);
+    if (t.len == 0) return;
+    TyKind k = ty_kind(t);
+    string base = k.kind == "user" ? ty_base(t) : t;
+    string[] scopes = [base];
+    if (k.kind == "user") {
+        for r in find_types(base) {
+            Sym s = sym_of(r);
+            if (s.kind == SK::Alias && ty_core(s.type) != base) scopes.push(ty_base(ty_core(s.type)));
+        }
+        for b in bounds_of(c, base, at) { scopes.push(b); }
+        for r in st.names.get_or("impl " + last_part(base), []) { scopes.push(ty_base(sym_of(r).iface)); }
+    }
+    for sc in scopes {
+        for r in st.scopes.get_or(last_part(sc), []) {
+            Sym s = sym_of(r);
+            if (s.kind != SK::Field && s.kind != SK::Method) continue;
+            if (s.head.contains("static") || (fields_only && s.kind != SK::Field)) continue;
+            if (k.kind != "user" && s.scope != base) continue;
+            add_sym(it, r, s.kind == SK::Field ? "0" : "1");
+        }
+    }
+    if (k.kind == "user" || fields_only) return;
+    string[] names = ["T", "K", "V", "E"];
+    string[] args = [k.t, k.k, k.v, k.e];
+    for b in builtin_methods {
+        if (b.on == k.kind) add_item(it, b.name, b.sig.contains("(") ? 2 : 5, ty_subst(b.sig, names, args), b.doc, "2");
+    }
+}
+
+// what `qual::` offers: variants and static methods of a type, or what a namespace holds
+void path_items(Items it, Unit u, int t, string qual) {
+    for r in st.scopes.get_or(last_part(qual), []) {
+        Sym s = sym_of(r);
+        if (!(s.scope == qual || s.scope.ends_with("::" + qual))) continue;
+        if (s.kind == SK::Field) continue;
+        if (s.kind == SK::Method && !s.head.contains("static")) continue;
+        add_sym(it, r, "0");
+    }
+}
+
+void include_items(Items it, Unit u, string partial) {
+    it.prefix = "";
+    for n in std_stub_names() {
+        if (n.starts_with(partial)) add_item(it, n, 17, "standard library", "", "1");
+    }
+    string[] dirs = [dir_of(u.path)];
+    for d in include_dirs(dir_of(u.path)) { dirs.push(d); }
+    long slash = last_index(partial, '/');
+    string sub = slash >= 0 ? partial.slice(0, slash + 1) : "";
+    for d in dirs {
+        for e in fs::read_dir(join_path(d, sub)).unwrap_or([]) {
+            if (e.name.starts_with(".")) continue;
+            string label = sub + e.name;
+            if (!label.starts_with(partial)) continue;
+            if (e.kind == fs::FileKind::Dir) add_item(it, label + "/", 19, "", "", "0");
+            else if (is_moxy_file(e.name) || e.name.ends_with(".h")) {
+                if (canon_path(join_path(d, label)) != u.path) add_item(it, label, 17, "", "", "0");
+            }
+        }
+    }
+}
+
+void general_items(Items it, Unit u, int t) {
+    Ctx c = ctx_at(u, t);
+    // locals, nearest declaration first
+    Local[] ls = locals_of(u, c.fn);
+    for (long i = ls.len - 1; i >= 0; i--) {
+        Local l = ls[i];
+        if (l.tok > t || t < l.from || t > l.to) continue;
+        string type = fits(it, l.name) && !it.seen.has(l.name) ? local_type(c, l) : "";
+        add_item(it, l.name, 6, type.len > 0 ? "\(type) \(l.name)" : l.name, "", "0");
+    }
+    if (self_type(u, t).len > 0) {
+        add_item(it, "self", 6, self_type(u, t), "", "0");
+        add_item(it, "Self", 7, self_type(u, t), "", "3");
+    }
+    if (c.fn >= 0) {
+        for tp in tparam_names(u.syms[c.fn].tparams) { add_item(it, tp, 25, "type parameter", "", "0"); }
+    }
+    // declarations: this file and what it includes first, then the rest of the workspace
+    int[] reach = closure(u);
+    string here = ns_at(u, t);
+    for name in st.names.keys() {
+        if (name.starts_with("impl ") || !fits(it, name)) continue;
+        if (it.prefix.len == 0 && it.list.len > 300) break;
+        for r in st.names[name] {
+            Sym s = sym_of(r);
+            if (is_member_kind(s.kind)) continue;
+            bool visible = s.scope.len == 0 || s.scope == here || here.starts_with(s.scope + "::") || uses_ns(u, s.scope);
+            if (!visible) continue;
+            bool near = reach.contains(r.unit);
+            if (!near && (st.units[r.unit].is_std || it.prefix.len == 0)) continue;
+            add_sym(it, r, near ? "1" : "4");
+            break;
+        }
+    }
+    for b in builtin_funcs { add_item(it, b.name, 3, b.sig, b.doc, "2"); }
+    for b in moxy_words { add_item(it, b.name, 14, b.sig, b.doc, "5"); }
+    for w in c_words { add_item(it, w, 14, "", "", "5"); }
+    if (st.snippets) {
+        for sn in snippets {
+            string first = sn.label.split(" ")[0];
+            if (it.prefix.len > 0 && !first.starts_with(it.prefix) && !fits(it, sn.label)) continue;
+            it.list.push(jo({ "label": js(sn.label), "kind": ji(15), "detail": js(sn.doc), "insertText": js(sn.body), "insertTextFormat": ji(2), "filterText": js(first), "sortText": js("6" + sn.label) }));
+        }
+    }
+}
+
+Json on_completion(Unit u, int offset) {
+    Items it = Items{ .list = [], .seen = {}, .prefix = "" };
+    Json empty = jo({ "isIncomplete": jb(false), "items": ja([]) });
+    if (u.comment_at(offset) >= 0) return empty;
+    // an include path: #include "std/
+    int ls = offset;
+    while (ls > 0 && u.text[ls - 1] != '\n') ls--;
+    string line = u.text.slice(ls, offset);
+    string lead = line.trim();
+    if (lead.starts_with("#")) {
+        long q = line.find("\"");
+        if (lead.slice(1, lead.len).trim().starts_with("include") && q >= 0 && !line.slice(q + 1, line.len).contains("\"")) include_items(it, u, line.slice(q + 1, line.len));
+        return jo({ "isIncomplete": jb(false), "items": ja(it.list) });
+    }
+    int p = u.tok_before(offset);
+    // inside a string literal's text
+    int inside = u.tok_at(offset);
+    if (inside >= 0 && (u.toks[inside].kind == Tk::Str || u.toks[inside].kind == Tk::Chr) && offset > u.toks[inside].start && (offset < u.toks[inside].end || !u.toks[inside].text.ends_with("\"") || u.toks[inside].text.len == 1)) {
+        if (u.toks[inside].kind == Tk::Chr || !(offset == u.toks[inside].end && u.toks[inside].link >= 0 && u.toks[inside].link > inside)) return empty;
+    }
+    if (inside >= 0 && u.word(inside) && offset > u.toks[inside].start) {
+        // the part of the word before the cursor is what has been typed
+        it.prefix = u.text.slice(u.toks[inside].start, offset);
+        p = inside - 1;
+    } else if (p >= 0 && u.toks[p].kind == Tk::Num && u.toks[p].end == offset) {
+        return empty;
+    }
+    prepare(u);
+    Ctx c = ctx_at(u, p >= 0 ? p : 0);
+    if (p >= 0 && u.toks[p].kind == Tk::Punct && (u.at(p, ".") || u.at(p, "?.") || u.at(p, "->"))) {
+        bool designator = u.at(p, ".") && (u.at(p - 1, "{") || u.at(p - 1, ","));
+        string recv = designator ? literal_type(c, p) : type_before(c, p - 1);
+        member_items(it, c, recv, p, designator);
+    } else if (p >= 0 && u.at(p, "::")) {
+        int q = p - 1;
+        if (u.at(q, ">")) {
+            int lt = angle_open(u, q, q > 64 ? q - 64 : 0);
+            if (lt > 0) q = lt - 1;
+        }
+        if (u.word(q)) {
+            string qual = u.tx(q);
+            while (u.at(q - 1, "::") && u.word(q - 2)) {
+                q -= 2;
+                qual = u.tx(q) + "::" + qual;
+            }
+            if (qual == "Self") qual = ty_base(self_type(u, p));
+            path_items(it, u, p, qual);
+        }
+    } else {
+        general_items(it, u, p >= 0 ? p : 0);
+    }
+    return jo({ "isIncomplete": jb(it.list.len >= 500), "items": ja(it.list) });
+}

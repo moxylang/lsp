@@ -1,0 +1,142 @@
+// JSON-RPC over stdio: Content-Length framing, reading with a timeout, and the
+// small helpers that build and take apart JSON
+
+#include "std/json.mxy"
+#include "store.mxy"
+
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static char in_buf[65536];
+static int in_len = 0;
+static int in_at = 0;
+
+// input can be read within `ms` milliseconds (a negative `ms` waits for it)
+bool input_ready(int ms) {
+    if (in_at < in_len) return true;
+    struct pollfd p;
+    p.fd = 0;
+    p.events = POLLIN;
+    p.revents = 0;
+    return poll(&p, 1, ms) > 0;
+}
+
+// the next byte of standard input, or -1 at its end
+int next_byte() {
+    if (in_at >= in_len) {
+        ssize_t n = read(0, in_buf, sizeof(in_buf));
+        if (n <= 0) return -1;
+        in_len = (int)n;
+        in_at = 0;
+    }
+    int c = (int)(u8)in_buf[in_at];
+    in_at++;
+    return c;
+}
+
+// the next message's body, or null at the end of input
+string? read_message() {
+    int length = 0;
+    while (true) {
+        string line = "";
+        while (true) {
+            int c = next_byte();
+            if (c < 0) return null;
+            if (c == '\n') break;
+            if (c != '\r') line += string((char)c);
+        }
+        if (line.lower().starts_with("content-length:")) length = lead_int(line.slice(15, line.len));
+        if (line.len > 0 || length <= 0) continue;
+        char *buf = malloc(length + 1);
+        for (int i = 0; i < length; i++) {
+            int c = next_byte();
+            if (c < 0) {
+                free(buf);
+                return null;
+            }
+            // a NUL would end the string early
+            buf[i] = c == 0 ? ' ' : (char)c;
+        }
+        buf[length] = 0;
+        string body = string(buf);
+        free(buf);
+        return body;
+    }
+}
+
+void send(Json msg) {
+    string body = json_emit(msg);
+    if (st.testing) {
+        st.sent.push(body);
+        return;
+    }
+    string frame = "Content-Length: \(body.len)\r\n\r\n" + body;
+    fwrite(frame, 1, frame.len, stdout);
+    fflush(stdout);
+}
+
+// ---- building ----
+
+Json js(string s) { return Json::Str(s); }
+Json ji(long long n) { return Json::Int(n); }
+Json jb(bool b) { return Json::Bool(b); }
+Json ja(Json[] items) { return Json::Arr(items); }
+Json jo(map[string, Json] members) { return Json::Obj(members); }
+
+Json jpos(Unit u, int offset) {
+    Pos p = u.pos_of(offset);
+    return jo({ "line": ji(p.line), "character": ji(p.ch) });
+}
+
+Json jrange(Unit u, int a, int b) { return jo({ "start": jpos(u, a), "end": jpos(u, b) }); }
+
+Json jtok(Unit u, int t) { return jrange(u, u.toks[t].start, u.toks[t].end); }
+
+Json jloc(Unit u, int a, int b) { return jo({ "uri": js(unit_uri(u)), "range": jrange(u, a, b) }); }
+
+Json markdown(string value) { return jo({ "kind": js("markdown"), "value": js(value) }); }
+
+// ---- reading ----
+
+Json? jget(Json? o, string key) {
+    if (o == null) return null;
+    return o.get(key);
+}
+
+string jstr(Json? n) {
+    if (n == null) return "";
+    return n.as_str() ?? "";
+}
+
+int jint(Json? n) {
+    if (n == null) return 0;
+    Json v = n;
+    match v {
+        Json::Int(i) => return (int)i,
+        Json::Num(d) => return (int)d,
+        _ => return 0,
+    }
+}
+
+bool jbool(Json? n) {
+    if (n == null) return false;
+    return n.as_bool() ?? false;
+}
+
+Json[] jarr(Json? n) {
+    if (n == null) return [];
+    return n.as_arr() ?? [];
+}
+
+// ---- envelopes ----
+
+void respond(Json id, Json result) { send(jo({ "jsonrpc": js("2.0"), "id": id, "result": result })); }
+
+void respond_error(Json id, int code, string message) {
+    st.sent_error = true;
+    send(jo({ "jsonrpc": js("2.0"), "id": id, "error": jo({ "code": ji(code), "message": js(message) }) }));
+}
+
+void notify(string method, Json params) { send(jo({ "jsonrpc": js("2.0"), "method": js(method), "params": params })); }

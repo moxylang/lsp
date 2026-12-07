@@ -1,0 +1,13 @@
+project:
+  name: "moxylsp"
+  version: "0.1.0"
+  description: "A language server for Moxy, written in Moxy"
+  author: "moxylang"
+  license: "MIT"
+
+build:
+  cflags: "-Wall -Wno-parentheses-equality"
+  includes:
+    - "src"
+
+dependencies:

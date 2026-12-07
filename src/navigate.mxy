@@ -1,0 +1,284 @@
+// hover, signature help, go to definition, references, highlights and rename
+
+#include "resolve.mxy"
+#include "rpc.mxy"
+#include "describe.mxy"
+#include "diagnose.mxy"
+
+Json null_json() { return Json::Null; }
+
+// the include directive's target at token t as a unit, when t is one
+Unit? include_at(Unit u, int t) {
+    for inc in u.incs {
+        if (inc.tok == t) return resolve_include(u, inc.target);
+    }
+    return null;
+}
+
+Json on_hover(Unit u, int offset) {
+    if (u.comment_at(offset) >= 0) return null_json();
+    int t = u.tok_at(offset);
+    if (t < 0) return null_json();
+    prepare(u);
+    if (u.toks[t].kind == Tk::Directive) {
+        Unit? target = include_at(u, t);
+        if (target == null) return null_json();
+        return jo({ "contents": markdown("`\(short_path(target))`" + (target.is_std ? "\n\nStandard library module." : "")), "range": jtok(u, t) });
+    }
+    if (!u.word(t)) return null_json();
+    Res r = resolve(u, t);
+    string text = "";
+    if (r.kind == 1) {
+        text = sym_hover(r.refs[0], u);
+        if (r.loose && r.refs.len > 1) text += "\n\nOne of \(r.refs.len) members with this name; the receiver's type is not known here.";
+    } else if (r.kind == 2) {
+        string type = r.type;
+        if (type.len == 0 && u.open) {
+            load_auto_types(u);
+            type = u.auto_types.get_or(u.toks[r.local.tok].start, "");
+        }
+        text = code_block("\(type.len > 0 ? type : "auto") \(r.local.name)") + "\n\n" + (r.local.param ? "Parameter" : r.local.how == 4 ? "Pattern binding" : r.local.how >= 2 ? "Loop variable" : "Local variable");
+    } else if (r.kind == 3) {
+        text = code_block(r.sig);
+        if (r.doc.len > 0) text += "\n\n" + r.doc;
+    }
+    if (text.len == 0) return null_json();
+    return jo({ "contents": markdown(text), "range": jtok(u, t) });
+}
+
+Json sym_location(Ref r) {
+    Unit u = st.units[r.unit];
+    Sym s = u.syms[r.sym];
+    return jloc(u, s.name_start, s.name_end);
+}
+
+Json on_definition(Unit u, int offset) {
+    int t = u.tok_at(offset);
+    if (t < 0) return ja([]);
+    prepare(u);
+    if (u.toks[t].kind == Tk::Directive) {
+        Unit? target = include_at(u, t);
+        if (target == null) return ja([]);
+        return ja([jloc(target, 0, 0)]);
+    }
+    Res r = resolve(u, t);
+    Json[] out = [];
+    if (r.kind == 1) {
+        // a definition is preferred to its prototypes
+        Ref[] bodies = [];
+        for x in r.refs {
+            if (sym_of(x).body >= 0) bodies.push(x);
+        }
+        for x in(bodies.len > 0 && !r.loose ? bodies : r.refs) { out.push(sym_location(x)); }
+    } else if (r.kind == 2) {
+        out.push(jloc(u, u.toks[r.local.tok].start, u.toks[r.local.tok].end));
+    }
+    return ja(out);
+}
+
+Json on_type_definition(Unit u, int offset) {
+    int t = u.tok_at(offset);
+    if (t < 0 || !u.word(t)) return ja([]);
+    prepare(u);
+    Res r = resolve(u, t);
+    string type = r.type;
+    if (r.kind == 2 && type.len == 0 && u.open) {
+        load_auto_types(u);
+        type = u.auto_types.get_or(u.toks[r.local.tok].start, "");
+    }
+    TyKind k = ty_kind(ty_core(type));
+    string base = k.kind == "user" ? ty_base(k.t) : ty_base(ty_core(k.kind == "map" ? k.v : k.t));
+    Json[] out = [];
+    for x in ranked(u, find_types(base)) { out.push(sym_location(x)); }
+    return ja(out);
+}
+
+// ---- references ----
+
+struct Use {
+    int unit;
+    int start;
+    int end;
+    bool decl;
+}
+
+// every use of what token t names; `everywhere` looks beyond this unit
+Use[] find_uses(Unit u, int t, bool everywhere) {
+    Use[] out = [];
+    if (!u.word(t)) return out;
+    prepare(u);
+    Res target = resolve(u, t);
+    string name = u.tx(t);
+    if (target.kind == 2) {
+        // a local: the function that declares it
+        int a = 0;
+        int b = u.n() - 1;
+        if (target.fn >= 0) {
+            a = u.syms[target.fn].from;
+            b = u.syms[target.fn].to;
+        }
+        for (int i = a; i <= b; i++) {
+            if (!u.word(i) || u.tx(i) != name) continue;
+            Res r = resolve(u, i);
+            if (r.kind == 2 && r.local.tok == target.local.tok) out.push(Use{ .unit = u.id, .start = u.toks[i].start, .end = u.toks[i].end, .decl = i == target.local.tok });
+        }
+        return out;
+    }
+    if (target.kind != 1 || target.loose) return out;
+    // a member reached through a value of unknown type counts when no other member shares the name
+    Sym first = sym_of(target.refs[0]);
+    bool member_like = first.kind == SK::Field || first.kind == SK::Method;
+    map[string, bool] keys = {};
+    for r in named(name) {
+        Sym s = sym_of(r);
+        if (s.kind == SK::Field || s.kind == SK::Method) keys[sym_key(s)] = true;
+    }
+    bool unique = member_like && keys.len == 1;
+    long count = everywhere ? st.units.len : 1;
+    for n in 0..count {
+        Unit v = everywhere ? st.units[n] : u;
+        if (!v.text.contains(name)) continue;
+        prepare(v);
+        for i in 0..v.n() {
+            if (!v.word((int)i) || v.toks[i].text != name) continue;
+            Res r = resolve(v, (int)i);
+            bool same = same_target(target, r, u, v) || (unique && r.kind == 1 && r.loose);
+            if (!same) continue;
+            out.push(Use{ .unit = v.id, .start = v.toks[i].start, .end = v.toks[i].end, .decl = v.decl_at.has((int)i) });
+        }
+        // a macro's name is inside its directive, not a token of its own
+        for s in v.syms {
+            if (s.kind != SK::Macro || s.name != name) continue;
+            for x in target.refs {
+                if (sym_key(sym_of(x)) == sym_key(s)) {
+                    out.push(Use{ .unit = v.id, .start = s.name_start, .end = s.name_end, .decl = true });
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+Json on_references(Unit u, int offset, bool with_decl) {
+    Json[] out = [];
+    for x in find_uses(u, u.tok_at(offset), true) {
+        if (x.decl && !with_decl) continue;
+        out.push(jloc(st.units[x.unit], x.start, x.end));
+    }
+    return ja(out);
+}
+
+Json on_highlight(Unit u, int offset) {
+    Json[] out = [];
+    for x in find_uses(u, u.tok_at(offset), false) { out.push(jo({ "range": jrange(u, x.start, x.end), "kind": ji(x.decl ? 3 : 2) })); }
+    return ja(out);
+}
+
+// why the name at token t cannot be renamed, or "" when it can
+string rename_problem(Unit u, int t) {
+    if (t < 0 || !u.word(t)) return "There is no name here to rename.";
+    prepare(u);
+    Res r = resolve(u, t);
+    if (r.kind == 0) return "'\(u.tx(t))' is not declared in Moxy code, so its uses cannot be found.";
+    if (r.kind == 3) return "'\(u.tx(t))' is built into the language.";
+    if (r.kind == 1 && r.loose) return "The type of the value before '\(u.tx(t))' is not known here, so it is unclear which member this is.";
+    if (r.kind == 1) {
+        for x in r.refs {
+            if (st.units[x.unit].is_std) return "'\(u.tx(t))' belongs to the standard library.";
+        }
+    }
+    return "";
+}
+
+Json on_rename(Unit u, int offset, string new_name, Json id) {
+    int t = u.tok_at(offset);
+    string problem = rename_problem(u, t);
+    if (problem.len == 0 && (!is_word(new_name) || c_words.contains(new_name))) problem = "'\(new_name)' is not a valid name.";
+    if (problem.len > 0) {
+        respond_error(id, -32803, problem);
+        return null_json();
+    }
+    map[string, Json] changes = {};
+    map[string, bool] seen = {};
+    for x in find_uses(u, t, true) {
+        Unit v = st.units[x.unit];
+        string key = "\(x.unit):\(x.start)";
+        if (seen.has(key)) continue;
+        seen[key] = true;
+        Json[] edits = jarr(changes.get_or(v.uri, ja([])));
+        edits.push(jo({ "range": jrange(v, x.start, x.end), "newText": js(new_name) }));
+        changes[v.uri] = ja(edits);
+    }
+    return jo({ "changes": jo(changes) });
+}
+
+// ---- signature help ----
+
+Json on_signature(Unit u, int offset) {
+    int p = u.tok_before(offset);
+    if (p < 0 || u.comment_at(offset) >= 0) return null_json();
+    // the innermost call the position is inside, and how many arguments precede it
+    int open = -1;
+    int commas = 0;
+    int i = p;
+    while (i >= 0) {
+        if (u.at(i, ")") || u.at(i, "]") || u.at(i, "}")) {
+            int o = u.close(i, -1);
+            if (o < 0) break;
+            i = o - 1;
+            continue;
+        }
+        if (u.at(i, "(")) {
+            int c = u.close(i, -1);
+            if (c >= 0 && u.toks[c].end <= offset) break;
+            if (u.word(i - 1) || u.at(i - 1, ">")) {
+                open = i;
+                break;
+            }
+            commas = 0;
+        } else if (u.at(i, ",")) {
+            commas++;
+        } else if (u.at(i, ";") || u.at(i, "{")) {
+            break;
+        }
+        i--;
+    }
+    if (open < 0) return null_json();
+    int callee = open - 1;
+    if (u.at(callee, ">")) {
+        int lt = angle_open(u, callee, callee > 64 ? callee - 64 : 0);
+        if (lt > 0) callee = lt - 1;
+    }
+    if (!u.word(callee)) return null_json();
+    prepare(u);
+    Res r = resolve(u, callee);
+    Json[] sigs = [];
+    if (r.kind == 1) {
+        for x in r.refs {
+            Sym s = sym_of(x);
+            if (!s.callable) continue;
+            Json[] params = [];
+            for part in split_top(s.params, ',') {
+                if (part.len > 0 && part != "void") params.push(jo({ "label": js(part) }));
+            }
+            map[string, Json] sig = { "label": js(sym_line(s)), "parameters": ja(params) };
+            string doc = sym_doc(x);
+            if (doc.len > 0) sig["documentation"] = markdown(doc);
+            sigs.push(jo(sig));
+            if (sigs.len >= 8) break;
+        }
+    } else if (r.kind == 3 && r.sig.contains("(")) {
+        long a = r.sig.find("(");
+        long b = last_index(r.sig, ')');
+        Json[] params = [];
+        if (b > a) {
+            for part in split_top(r.sig.slice(a + 1, b), ',') {
+                if (part.len > 0) params.push(jo({ "label": js(part) }));
+            }
+        }
+        sigs.push(jo({ "label": js(r.sig), "parameters": ja(params), "documentation": markdown(r.doc) }));
+    }
+    if (sigs.len == 0) return null_json();
+    return jo({ "signatures": ja(sigs), "activeSignature": ji(0), "activeParameter": ji(commas) });
+}

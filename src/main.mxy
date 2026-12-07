@@ -1,0 +1,62 @@
+// moxylsp: a language server for Moxy, over stdio.
+//
+// It keeps its own model of each file (tokens and declarations) for navigation
+// and completion, and runs the `moxy` compiler (from MOXY_PATH, or the PATH) for
+// diagnostics, the types of `auto` locals and formatting.
+
+#include "server.mxy"
+
+// every request that needs no compiler, at every token of the files given: a
+// crash here is a crash a user would hit (moxylsp --exercise files...)
+int exercise(string[] paths) {
+    st.testing = true;
+    st.moxy = "";
+    long tokens = 0;
+    for path in paths {
+        string text = fs::read_text(path).unwrap_or("");
+        Unit u = open_doc(path_to_uri(fs::absolute(path).unwrap_or(path)), text, 1);
+        on_document_symbols(u);
+        on_folding(u);
+        on_links(u);
+        on_semantic_tokens(u);
+        for t in 0..u.n() {
+            int a = u.toks[t].start;
+            int b = u.toks[t].end;
+            on_hover(u, a);
+            on_definition(u, a);
+            on_type_definition(u, a);
+            on_signature(u, b);
+            if (t % 5 == 0) on_completion(u, b);
+            if (t % 23 == 0) on_highlight(u, a);
+            tokens++;
+        }
+        u.lint_dirty = false;
+        close_doc(u);
+        st.sent = [];
+    }
+    print("exercised \(paths.len) files, \(tokens) tokens, \(st.units.len) units");
+    return 0;
+}
+
+int main(string[] args) {
+    for i in 1..args.len {
+        string a = args[i];
+        if (a == "--version" || a == "-v") {
+            print("moxylsp \(server_version()) (standard library of moxy \(std_stub_version()))");
+            return 0;
+        }
+        if (a == "--help" || a == "-h") {
+            print("moxylsp \(server_version()): a language server for Moxy");
+            print("");
+            print("usage: moxylsp [--stdio]");
+            print("");
+            print("Speaks the Language Server Protocol on standard input and output.");
+            print("Runs the compiler named by MOXY_PATH, or `moxy` from the PATH.");
+            return 0;
+        }
+    }
+    st.moxy = process::env_get("MOXY_PATH") ?? "moxy";
+    if (args.len > 2 && args[1] == "--exercise") return exercise(args.slice(2, args.len));
+    serve();
+    return 0;
+}

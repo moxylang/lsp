@@ -1,0 +1,330 @@
+// one source file as the server sees it: its text, tokens, bracket pairs, comments,
+// and the names it declares. There is no AST: everything works on this model.
+
+#include "lex.mxy"
+
+enum SK { Func, Method, Struct, Union, Enum, Variant, Const, Field, Iface, Actor, Alias, Var, Macro, Ns, Test, Impl }
+
+// a declared name
+struct Sym {
+    SK kind;
+    string name;
+    string scope; // what it is declared in: a namespace path, or the type for members; "" at top level
+    string type; // a variable's or field's type, a function's return type, a variant's enum
+    string params; // the parameter list of a callable, as written
+    string tparams; // "<T: Ord>", or ""
+    string head; // leading words: static, async, ref, shared, typedef, weak ...
+    string iface; // the interface, for an `impl Iface for T` block and its methods
+    bool callable;
+    int tok; // the name's token, or the directive for a macro
+    int name_start; // the name's bytes
+    int name_end;
+    int from; // tokens of the whole declaration
+    int to;
+    int body; // the opening brace, or -1
+    int popen; // the parameter list's opening paren, or -1
+    int unit;
+}
+
+struct Inc {
+    string target;
+    int tok;
+    bool angle;
+}
+
+// a name declared inside a function: parameter, variable, loop variable, pattern binding
+struct Local {
+    string name;
+    string type; // as written; "" when it comes from `how`
+    int tok;
+    int from; // tokens where it is visible
+    int to;
+    bool param;
+    int how; // 0 declared, 1 auto from the expression at `init`, 2 element of it, 3 index or key of it, 4 pattern binding over it
+    int init;
+    string ctor; // how 4: the constructor around the binding ("Ok", "Shape::Circle"), and its position
+    int arg;
+}
+
+struct Pos {
+    int line;
+    int ch;
+}
+
+ref struct Unit {
+    int id;
+    string path;
+    string uri;
+    string text;
+    int version;
+    bool open;
+    bool is_std;
+    bool script;
+    long long mtime;
+    Tok[] toks;
+    int[] pair; // the partner of ( [ { ) ] }, or -1
+    int[] lines;
+    Span[] comments;
+    Sym[] syms;
+    Inc[] incs;
+    string[] usings;
+    map[int, int] decl_at; // name token -> index in syms
+    map[int, Local[]] locals; // function body -> its locals, made on demand
+    string[] deps; // resolved include paths
+    bool deps_done;
+    int[] reach; // the units its includes reach, itself first
+    int reach_gen;
+    bool lint_dirty;
+    bool reported; // diagnostics were published for it, so they must be cleared when they go
+    double changed_at;
+    int rev; // goes up each time the text is read again
+    map[int, string] auto_types; // the compiler's type for each `auto` local, by the name's byte offset
+    int auto_rev;
+}
+
+impl Unit {
+    int n() { return (int)self.toks.len; }
+
+    string tx(int i) {
+        if (i < 0 || i >= self.toks.len) return "";
+        return self.toks[i].text;
+    }
+
+    bool word(int i) { return i >= 0 && i < self.toks.len && self.toks[i].kind == Tk::Ident; }
+
+    // a word or punctuator spelled w (never a literal)
+    bool at(int i, string w) {
+        if (i < 0 || i >= self.toks.len) return false;
+        Tk k = self.toks[i].kind;
+        return (k == Tk::Ident || k == Tk::Punct) && self.toks[i].text == w;
+    }
+
+    bool opens(int i) { return self.at(i, "(") || self.at(i, "[") || self.at(i, "{"); }
+
+    // the partner of the bracket at i, or `fallback` when it has none
+    int close(int i, int fallback) {
+        if (i < 0 || i >= self.pair.len) return fallback;
+        return self.pair[i] >= 0 ? self.pair[i] : fallback;
+    }
+
+    // the index just past the bracket pair opening at i
+    int skip(int i) { return self.close(i, self.n() - 1) + 1; }
+
+    int line_of(int i) {
+        if (i < 0) return 0;
+        if (i >= self.toks.len) return (int)self.lines.len;
+        return self.toks[i].line;
+    }
+
+    // the token containing a byte offset, or ending exactly there; -1 when none
+    int tok_at(int offset) {
+        int lo = 0;
+        int hi = self.n() - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            if (offset < self.toks[mid].start) hi = mid - 1;
+            else if (offset > self.toks[mid].end) lo = mid + 1;
+            else {
+                // between two touching tokens, prefer the word
+                if (offset == self.toks[mid].end && mid + 1 < self.n() && self.toks[mid + 1].start == offset && self.toks[mid + 1].kind == Tk::Ident) return mid + 1;
+                if (offset == self.toks[mid].start && mid > 0 && self.toks[mid - 1].end == offset && self.toks[mid - 1].kind == Tk::Ident && self.toks[mid].kind != Tk::Ident) return mid - 1;
+                return mid;
+            }
+        }
+        return -1;
+    }
+
+    // the last token that ends at or before a byte offset, or -1
+    int tok_before(int offset) {
+        int lo = 0;
+        int hi = self.n() - 1;
+        int best = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            if (self.toks[mid].end <= offset) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return best;
+    }
+
+    // the comment containing a byte offset, or -1
+    int comment_at(int offset) {
+        for i, c in self.comments {
+            if (c.start > offset) break;
+            if (offset > c.start && offset <= c.end) {
+                // a block comment is closed at its end; a line comment still runs there
+                bool block = byte_at(self.text, c.start + 1) == '*';
+                if (block && offset == c.end && self.text.slice(c.end - 2, c.end) == "*/") continue;
+                return (int)i;
+            }
+        }
+        return -1;
+    }
+
+    int offset_of(int line, int ch) {
+        if (line < 0) return 0;
+        if (line >= self.lines.len) return (int)self.text.len;
+        int o = self.lines[line];
+        int units = 0;
+        int len = (int)self.text.len;
+        while (o < len && self.text[o] != '\n' && units < ch) {
+            int c = byte_at(self.text, o);
+            int adv = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+            units += adv == 4 ? 2 : 1;
+            o += adv;
+        }
+        return o > len ? len : o;
+    }
+
+    Pos pos_of(int offset) {
+        int lo = 0;
+        int hi = (int)self.lines.len - 1;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            if (self.lines[mid] <= offset) lo = mid;
+            else hi = mid - 1;
+        }
+        int units = 0;
+        int o = self.lines[lo];
+        int len = (int)self.text.len;
+        while (o < offset && o < len) {
+            int c = byte_at(self.text, o);
+            int adv = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+            units += adv == 4 ? 2 : 1;
+            o += adv;
+        }
+        return Pos{ .line = lo, .ch = units };
+    }
+
+    // the source between two tokens [a, b), on one line with single spaces
+    string src(int a, int b) {
+        if (a < 0) a = 0;
+        if (b > self.n()) b = self.n();
+        if (a >= b) return "";
+        string raw = self.text.slice(self.toks[a].start, self.toks[b - 1].end);
+        if (!raw.contains("\n") && !raw.contains("  ") && !raw.contains("\t")) return raw;
+        string out = "";
+        bool gap = false;
+        for c in raw {
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                gap = true;
+                continue;
+            }
+            if (gap && out.len > 0) out += " ";
+            gap = false;
+            out += string(c);
+        }
+        return out;
+    }
+}
+
+Unit unit_new(string path, string uri, string text) {
+    return Unit{ .id = -1, .path = path, .uri = uri, .text = text, .version = 0, .open = false, .is_std = false, .script = path.ends_with(".mxys"), .mtime = 0, .toks = [], .pair = [], .lines = [0], .comments = [], .syms = [], .incs = [], .usings = [], .decl_at = {}, .locals = {}, .deps = [], .deps_done = false, .reach = [], .reach_gen = -1, .lint_dirty = false, .reported = false, .changed_at = 0, .rev = 0, .auto_types = {}, .auto_rev = -1 };
+}
+
+Sym sym_new(SK kind, string name, string scope, int tok, int from, int to) {
+    return Sym{ .kind = kind, .name = name, .scope = scope, .type = "", .params = "", .tparams = "", .head = "", .iface = "", .callable = false, .tok = tok, .name_start = 0, .name_end = 0, .from = from, .to = to, .body = -1, .popen = -1, .unit = -1 };
+}
+
+string qualify(string scope, string name) { return scope.len == 0 ? name : scope + "::" + name; }
+
+// the last component of a::b::c
+string last_part(string path) {
+    long i = path.len - 1;
+    while (i > 0) {
+        if (path[i] == ':' && path[i - 1] == ':') return path.slice(i + 1, path.len);
+        i--;
+    }
+    return path;
+}
+
+bool is_type_kind(SK k) { return k == SK::Struct || k == SK::Union || k == SK::Enum || k == SK::Iface || k == SK::Actor || k == SK::Alias; }
+bool is_member_kind(SK k) { return k == SK::Field || k == SK::Method || k == SK::Variant; }
+
+void match_brackets(Unit u) {
+    int[] pair = [];
+    int[] stack = [];
+    for i in 0..u.toks.len {
+        pair.push(-1);
+        Tok t = u.toks[i];
+        if (t.kind != Tk::Punct || t.end - t.start != 1) continue;
+        char c = t.text[0];
+        if (c == '(' || c == '[' || c == '{') {
+            stack.push((int)i);
+        } else if (c == ')' || c == ']' || c == '}') {
+            char want = c == ')' ? '(' : c == ']' ? '[' : '{';
+            // a closer with no opener of its kind leaves the stack alone
+            long k = stack.len - 1;
+            while (k >= 0 && u.toks[stack[k]].text[0] != want) {
+                if (c != '}') break;
+                k--;
+            }
+            if (k >= 0 && u.toks[stack[k]].text[0] == want) {
+                while (stack.len - 1 > k) stack.pop();
+                int open = stack.pop();
+                pair[i] = open;
+                pair[open] = (int)i;
+            }
+        }
+    }
+    u.pair = pair;
+}
+
+// the documentation comment directly above a byte offset: /// lines, a /** */ block,
+// or plain // lines with no blank line between them and the declaration
+string doc_above(Unit u, int offset) {
+    int lo = 0;
+    int hi = (int)u.comments.len - 1;
+    int last = -1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (u.comments[mid].end <= offset) {
+            last = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (last < 0) return "";
+    string[] parts = [];
+    int at = offset;
+    int k = last;
+    while (k >= 0) {
+        Span c = u.comments[k];
+        string gap = u.text.slice(c.end, at);
+        int newlines = 0;
+        bool clean = true;
+        for ch in gap {
+            if (ch == '\n') newlines++;
+            else if (ch != ' ' && ch != '\t' && ch != '\r') clean = false;
+        }
+        if (!clean || newlines > 1) break;
+        // a comment after code on its own line belongs to that code
+        int ls = c.start;
+        while (ls > 0 && u.text[ls - 1] != '\n') ls--;
+        if (u.text.slice(ls, c.start).trim().len > 0) break;
+        string raw = u.text.slice(c.start, c.end);
+        if (raw.starts_with("/*")) {
+            string body = raw.slice(raw.starts_with("/**") ? 3 : 2, raw.ends_with("*/") ? raw.len - 2 : raw.len);
+            string[] lines = [];
+            for line in body.split("\n") {
+                string l = line.trim();
+                if (l.starts_with("* ")) l = l.slice(2, l.len);
+                else if (l == "*") l = "";
+                lines.push(l);
+            }
+            parts.insert(0, lines.join("\n").trim());
+            break;
+        }
+        string l = raw.slice(raw.starts_with("///") ? 3 : 2, raw.len);
+        if (l.starts_with(" ")) l = l.slice(1, l.len);
+        parts.insert(0, l);
+        at = c.start;
+        k--;
+    }
+    return parts.join("\n").trim();
+}

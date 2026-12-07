@@ -1,0 +1,651 @@
+// the declarations of a unit: a tolerant walk over its tokens that finds functions,
+// types and their members, variables, macros, namespaces, impl blocks and tests.
+// Function bodies are skipped here; scope.mxy reads them when a request needs one.
+
+#include "unit.mxy"
+
+static string[] decl_mods = ["typedef", "static", "extern", "inline", "const", "volatile", "register", "_Noreturn", "_Thread_local", "shared", "ref", "async", "__inline", "__inline__"];
+static string[] field_quals = ["weak", "unowned", "strong", "atomic", "const", "volatile", "static"];
+static string[] stmt_words = ["if", "else", "for", "while", "do", "return", "switch", "case", "default", "break", "continue", "goto", "match", "defer", "await", "sizeof", "select", "lock", "gate", "spawn", "parallel", "in", "using", "namespace", "impl", "interface", "typedef"];
+
+bool is_stmt_word(string w) { return stmt_words.contains(w); }
+
+// the `>` closing the `<` at token a, searching up to `limit`; -1 when it never closes
+int angle_close(Unit u, int a, int limit) {
+    int depth = 0;
+    int i = a;
+    while (i < limit) {
+        if (u.at(i, "<")) depth++;
+        else if (u.at(i, ">")) {
+            depth--;
+            if (depth == 0) return i;
+        } else if (u.opens(i)) {
+            i = u.skip(i);
+            continue;
+        } else if (u.at(i, ";") || u.at(i, "{")) {
+            return -1;
+        }
+        i++;
+    }
+    return -1;
+}
+
+// the `<` opening the `>` at token z, searching back to `limit`; -1 when there is none
+int angle_open(Unit u, int z, int limit) {
+    int depth = 0;
+    int i = z;
+    while (i >= limit) {
+        if (u.at(i, ">")) depth++;
+        else if (u.at(i, "<")) {
+            depth--;
+            if (depth == 0) return i;
+        } else if (u.at(i, ")") || u.at(i, "]")) {
+            int o = u.close(i, -1);
+            if (o < 0) return -1;
+            i = o;
+        } else if (u.at(i, ";") || u.at(i, "{") || u.at(i, "}")) {
+            return -1;
+        }
+        i--;
+    }
+    return -1;
+}
+
+// the commas between tokens [a, z) that are not inside brackets or type arguments
+int[] top_commas(Unit u, int a, int z) {
+    int[] out = [];
+    int angle = 0;
+    int i = a;
+    while (i < z) {
+        if (u.opens(i)) {
+            i = u.skip(i);
+            continue;
+        }
+        if (u.at(i, "<") && u.word(i - 1)) angle++;
+        else if (u.at(i, ">") && angle > 0) angle--;
+        else if (u.at(i, ",") && angle == 0) out.push(i);
+        i++;
+    }
+    return out;
+}
+
+void push_sym(Unit u, Sym s) {
+    if (s.tok >= 0 && s.tok < u.n() && s.name_end == 0) {
+        s.name_start = u.toks[s.tok].start;
+        s.name_end = u.toks[s.tok].end;
+    }
+    if (s.kind != SK::Macro && s.kind != SK::Impl && s.kind != SK::Test) u.decl_at[s.tok] = (int)u.syms.len;
+    u.syms.push(s);
+}
+
+string add_word(string head, string w) { return head.len == 0 ? w : head + " " + w; }
+
+// includes and macros, wherever they are written
+void parse_directive(Unit u, int i) {
+    Tok t = u.toks[i];
+    string s = t.text;
+    long p = 1;
+    while (is_blank(byte_at(s, p))) p++;
+    long ws = p;
+    while (is_alpha(byte_at(s, p))) p++;
+    string word = s.slice(ws, p);
+    while (is_blank(byte_at(s, p))) p++;
+    if (word == "include") {
+        int q = byte_at(s, p);
+        if (q != '"' && q != '<') return;
+        int endq = q == '"' ? '"' : '>';
+        long a = p + 1;
+        long b = a;
+        while (b < s.len && byte_at(s, b) != endq) b++;
+        u.incs.push(Inc{ .target = s.slice(a, b), .tok = i, .angle = q == '<' });
+        return;
+    }
+    if (word != "define" || !word_start(byte_at(s, p))) return;
+    long a = p;
+    while (word_char(byte_at(s, p))) p++;
+    Sym m = sym_new(SK::Macro, s.slice(a, p), "", i, i, i);
+    m.name_start = t.start + (int)a;
+    m.name_end = t.start + (int)p;
+    if (byte_at(s, p) == '(') {
+        long close = p;
+        while (close < s.len && s[close] != ')') close++;
+        m.params = s.slice(p + 1, close);
+        m.callable = true;
+        p = close < s.len ? close + 1 : close;
+    }
+    string body = s.slice(p, s.len).trim();
+    m.type = body.len > 80 ? body.slice(0, 77) + "..." : body;
+    push_sym(u, m);
+}
+
+// the name of one declarator among tokens [a, z): `x`, `*x`, `x[4]`, `(*x)(int)`, `x: 3`; -1 when there is none
+int declarator_name(Unit u, int a, int z) {
+    int i = a;
+    int name = -1;
+    while (i < z) {
+        if (u.at(i, "=") || u.at(i, ":")) break;
+        if (u.at(i, "(")) {
+            // (*name) or (name)
+            int c = u.close(i, z);
+            int k = i + 1;
+            while (k < c && (u.at(k, "*") || u.at(k, "const"))) k++;
+            if (k < c && u.word(k) && k > i + 1) return k;
+            i = c + 1;
+            continue;
+        }
+        if (u.at(i, "[")) {
+            // `int[] xs` continues to the name; `xs[4]` ends it
+            if (name >= 0 && name == i - 1 && !(u.at(i + 1, "]") || u.at(i + 1, ".."))) break;
+            i = u.skip(i);
+            continue;
+        }
+        if (u.word(i)) name = i;
+        i++;
+    }
+    return name;
+}
+
+// a function's head among tokens [a, e): the name, its parameter list, and where its type starts
+struct FnHead {
+    bool ok;
+    int name;
+    int popen;
+    int type_from;
+    string head;
+    string tparams;
+}
+
+FnHead func_head(Unit u, int a, int e) {
+    FnHead h = FnHead{ .ok = false, .name = -1, .popen = -1, .type_from = a, .head = "", .tparams = "" };
+    int s = a;
+    while (s < e && u.word(s) && (decl_mods.contains(u.tx(s)) || u.tx(s) == "static")) {
+        h.head = add_word(h.head, u.tx(s));
+        s++;
+    }
+    h.type_from = s;
+    int k = s;
+    while (k < e) {
+        if (u.at(k, "(")) {
+            int name = k - 1;
+            string tparams = "";
+            if (u.at(name, ">")) {
+                int lt = angle_open(u, name, s);
+                if (lt > s) {
+                    tparams = u.src(lt, name + 1);
+                    name = lt - 1;
+                }
+            }
+            if (name > s && u.word(name) && !is_stmt_word(u.tx(name)) && !u.at(name - 1, ".") && !u.at(name - 1, "->")) {
+                h.ok = true;
+                h.name = name;
+                h.popen = k;
+                h.tparams = tparams;
+                return h;
+            }
+            k = u.skip(k);
+            continue;
+        }
+        if (u.at(k, "[")) {
+            k = u.skip(k);
+            continue;
+        }
+        k++;
+    }
+    return h;
+}
+
+// fields between the braces of a struct, union or actor
+void parse_field(Unit u, int a, int z, string scope) {
+    string head = "";
+    int s = a;
+    while (s < z && u.word(s) && field_quals.contains(u.tx(s))) {
+        head = add_word(head, u.tx(s));
+        s++;
+    }
+    int names_from = s;
+    string type = "";
+    if ((u.at(s, "struct") || u.at(s, "union") || u.at(s, "enum")) && (u.at(s + 1, "{") || u.at(s + 2, "{"))) {
+        int open = u.at(s + 1, "{") ? s + 1 : s + 2;
+        names_from = u.skip(open);
+        type = u.src(s, open);
+    }
+    int[] commas = top_commas(u, names_from, z);
+    int seg = names_from;
+    for k in 0..(commas.len + 1) {
+        int end = k < commas.len ? commas[k] : z;
+        int name = declarator_name(u, seg, end);
+        if (name > s || (name >= names_from && type.len > 0)) {
+            if (type.len == 0) type = u.src(s, name);
+            Sym f = sym_new(SK::Field, u.tx(name), scope, name, a, z);
+            f.type = type.trim();
+            f.head = head;
+            push_sym(u, f);
+        }
+        seg = end + 1;
+    }
+}
+
+void parse_fields(Unit u, int a, int b, string scope) {
+    int i = a;
+    while (i < b) {
+        if (u.toks[i].kind == Tk::Directive || u.at(i, ";")) {
+            i++;
+            continue;
+        }
+        int e = i;
+        while (e < b && !u.at(e, ";")) e = u.opens(e) ? u.skip(e) : e + 1;
+        if (e > b) e = b;
+        parse_field(u, i, e, scope);
+        i = e + 1;
+    }
+}
+
+// methods (and for an actor, fields) between the braces of an impl, interface or actor
+void parse_members(Unit u, int a, int b, string scope, string iface, bool fields) {
+    int i = a;
+    while (i < b) {
+        if (u.toks[i].kind == Tk::Directive || u.at(i, ";")) {
+            i++;
+            continue;
+        }
+        int e = i;
+        while (e < b && !u.at(e, ";") && !u.at(e, "{")) e = (u.at(e, "(") || u.at(e, "[")) ? u.skip(e) : e + 1;
+        if (e > b) e = b;
+        FnHead h = func_head(u, i, e);
+        if (h.ok) {
+            Sym m = sym_new(SK::Method, u.tx(h.name), scope, h.name, i, e < b ? e : b - 1);
+            m.type = u.src(h.type_from, h.name);
+            m.params = u.src(h.popen + 1, u.close(h.popen, e));
+            m.popen = h.popen;
+            m.tparams = h.tparams;
+            m.head = h.head;
+            m.iface = iface;
+            m.callable = true;
+            if (e < b && u.at(e, "{")) {
+                m.body = e;
+                m.to = u.close(e, b - 1);
+            }
+            push_sym(u, m);
+            i = m.to + 1;
+            continue;
+        }
+        if (e < b && u.at(e, "{")) {
+            i = u.skip(e);
+            continue;
+        }
+        if (fields) parse_field(u, i, e, scope);
+        i = e + 1;
+    }
+}
+
+// the scope a type's members are filed under: its name without type arguments
+string type_scope(string ns, string target) {
+    string base = target;
+    long lt = base.find("<");
+    if (lt > 0 && !base.starts_with("map[") && !base.starts_with("fn")) base = base.slice(0, lt);
+    base = base.trim();
+    if (ns.len == 0 || base.contains("::") || !is_word(base) || is_builtin_type(base)) return base;
+    return qualify(ns, base);
+}
+
+static string[] builtin_types = ["void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "bool", "string", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "size_t", "_Bool"];
+
+bool is_builtin_type(string w) { return builtin_types.contains(w); }
+
+int parse_impl(Unit u, int i, int b, string ns) {
+    int open = i + 1;
+    while (open < b && !u.at(open, "{") && !u.at(open, ";") && !u.at(open, "}")) open++;
+    if (open >= b || !u.at(open, "{") || open == i + 1) return -1;
+    int a = i + 1;
+    string tparams = "";
+    if (u.at(a, "<")) {
+        int g = angle_close(u, a, open);
+        if (g > 0) {
+            tparams = u.src(a, g + 1);
+            a = g + 1;
+        }
+    }
+    int f = -1;
+    for (int k = a; k < open; k++) {
+        if (u.at(k, "for")) f = k;
+    }
+    string iface = f >= 0 ? u.src(a, f) : "";
+    int ta = f >= 0 ? f + 1 : a;
+    string target = u.src(ta, open);
+    int close = u.close(open, b - 1);
+    Sym s = sym_new(SK::Impl, target, ns, ta, i, close);
+    s.name_start = u.toks[ta].start;
+    s.name_end = u.toks[open - 1].end;
+    s.iface = iface;
+    s.tparams = tparams;
+    s.body = open;
+    push_sym(u, s);
+    parse_members(u, open + 1, close, type_scope(ns, target), iface, false);
+    return close + 1;
+}
+
+// `interface Name { ... }` and `actor Name { ... }`
+int parse_block_type(Unit u, int i, int b, string ns, SK kind) {
+    if (!u.word(i + 1)) return -1;
+    int k = i + 2;
+    string tparams = "";
+    if (u.at(k, "<")) {
+        int g = angle_close(u, k, b);
+        if (g < 0) return -1;
+        tparams = u.src(k, g + 1);
+        k = g + 1;
+    }
+    if (!u.at(k, "{")) return -1;
+    int close = u.close(k, b - 1);
+    Sym s = sym_new(kind, u.tx(i + 1), ns, i + 1, i, close);
+    s.tparams = tparams;
+    s.body = k;
+    push_sym(u, s);
+    // an interface's methods are filed under it twice: as its members, and as what impls of it provide
+    parse_members(u, k + 1, close, qualify(ns, s.name), kind == SK::Iface ? qualify(ns, s.name) : "", kind == SK::Actor);
+    return close + 1;
+}
+
+// the index after what trails a closing brace on its own line: declarators and a `;`
+int after_body(Unit u, int close, int b) {
+    int j = close + 1;
+    while (j < b && u.line_of(j) == u.line_of(close) && !u.at(j, ";")) j++;
+    if (j < b && u.at(j, ";") && u.line_of(j) == u.line_of(close)) j++;
+    return j;
+}
+
+// `struct Name { ... }`, `union`, `typedef struct { ... } Name;`; -1 when it is only a type in a larger declaration
+int parse_struct(Unit u, int i, int s, int b, string ns, string head) {
+    int k = s + 1;
+    int name = -1;
+    if (u.word(k)) {
+        name = k;
+        k++;
+    }
+    string tparams = "";
+    if (name >= 0 && u.at(k, "<")) {
+        int g = angle_close(u, k, b);
+        if (g > 0) {
+            tparams = u.src(k, g + 1);
+            k = g + 1;
+        }
+    }
+    if (!u.at(k, "{")) {
+        if (name >= 0 && u.at(k, ";")) return k + 1;
+        return -1;
+    }
+    int close = u.close(k, b - 1);
+    int after = close + 1;
+    bool same_line = after < b && u.line_of(after) == u.line_of(close);
+    if (name < 0) {
+        // typedef struct { ... } Name;
+        if (!same_line || !u.word(after)) return after_body(u, close, b);
+        name = after;
+    }
+    Sym t = sym_new(u.at(s, "union") ? SK::Union : SK::Struct, u.tx(name), ns, name, i, close);
+    t.tparams = tparams;
+    t.head = head;
+    t.body = k;
+    push_sym(u, t);
+    parse_fields(u, k + 1, close, qualify(ns, t.name));
+    if (same_line && head.contains("typedef") && u.word(after) && after != name && u.tx(after) != t.name) {
+        Sym al = sym_new(SK::Alias, u.tx(after), ns, after, i, after);
+        al.type = t.name;
+        push_sym(u, al);
+    }
+    return after_body(u, close, b);
+}
+
+int parse_enum(Unit u, int i, int s, int b, string ns, string head) {
+    int k = s + 1;
+    int name = -1;
+    if (u.word(k)) {
+        name = k;
+        k++;
+    }
+    string tparams = "";
+    if (name >= 0 && u.at(k, "<")) {
+        int g = angle_close(u, k, b);
+        if (g > 0) {
+            tparams = u.src(k, g + 1);
+            k = g + 1;
+        }
+    }
+    if (!u.at(k, "{")) {
+        if (name >= 0 && u.at(k, ";")) return k + 1;
+        return -1;
+    }
+    int close = u.close(k, b - 1);
+    int after = close + 1;
+    bool same_line = after < b && u.line_of(after) == u.line_of(close);
+    bool payload = false;
+    bool valued = false;
+    int j = k + 1;
+    while (j < close) {
+        if (u.at(j, "(")) payload = true;
+        if (u.at(j, "=")) valued = true;
+        j = u.opens(j) ? u.skip(j) : j + 1;
+    }
+    bool trailed = same_line && (u.at(after, ";") || u.at(after, "*") || (u.word(after) && !u.at(after, "impl") && !u.at(after, "interface")));
+    bool moxy = name >= 0 && (tparams.len > 0 || payload || (!valued && !trailed));
+    if (name < 0 && same_line && u.word(after)) name = after;
+    string ename = name >= 0 ? u.tx(name) : "";
+    if (name >= 0) {
+        Sym t = sym_new(SK::Enum, ename, ns, name, i, close);
+        t.tparams = tparams;
+        t.head = moxy ? head : add_word(head, "c");
+        t.body = k;
+        push_sym(u, t);
+    }
+    int[] commas = top_commas(u, k + 1, close);
+    int seg = k + 1;
+    for c in 0..(commas.len + 1) {
+        int end = c < commas.len ? commas[c] : close;
+        while (seg < end && u.toks[seg].kind == Tk::Directive) seg++;
+        if (seg < end && u.word(seg)) {
+            Sym v = sym_new(moxy ? SK::Variant : SK::Const, u.tx(seg), moxy ? qualify(ns, ename) : ns, seg, seg, end - 1);
+            v.type = moxy ? qualify(ns, ename) : (ename.len > 0 ? ename : "int");
+            if (moxy && u.at(seg + 1, "(")) {
+                v.params = u.src(seg + 2, u.close(seg + 1, end));
+                v.popen = seg + 1;
+                v.callable = true;
+            }
+            push_sym(u, v);
+        }
+        seg = end + 1;
+    }
+    return after_body(u, close, b);
+}
+
+// a function, or variables, or a typedef
+int parse_decl(Unit u, int i, int b, string ns) {
+    int s = i;
+    string head = "";
+    while (s < b && u.word(s) && decl_mods.contains(u.tx(s))) {
+        head = add_word(head, u.tx(s));
+        s++;
+    }
+    if (u.at(s, "struct") || u.at(s, "union")) {
+        int r = parse_struct(u, i, s, b, ns, head);
+        if (r > 0) return r;
+    } else if (u.at(s, "enum")) {
+        int r = parse_enum(u, i, s, b, ns, head);
+        if (r > 0) return r;
+    }
+    int e = s;
+    while (e < b) {
+        if (u.at(e, "(") || u.at(e, "[")) {
+            e = u.skip(e);
+            continue;
+        }
+        if (u.at(e, "{") || u.at(e, ";") || u.at(e, "=") || u.at(e, "}") || u.toks[e].kind == Tk::Directive) break;
+        e++;
+    }
+    if (e > b) e = b;
+    if (e == i) return i + 1;
+    FnHead h = func_head(u, i, e);
+    bool starts_body = e < b && u.at(e, "{");
+    if (h.ok && (e >= b || !u.at(e, "="))) {
+        Sym f = sym_new(SK::Func, u.tx(h.name), ns, h.name, i, e < b ? e : b - 1);
+        f.type = u.src(h.type_from, h.name);
+        f.params = u.src(h.popen + 1, u.close(h.popen, e));
+        f.popen = h.popen;
+        f.tparams = h.tparams;
+        f.head = h.head;
+        f.callable = true;
+        if (starts_body) {
+            f.body = e;
+            f.to = u.close(e, b - 1);
+        }
+        push_sym(u, f);
+        if (e < b && !starts_body && !u.at(e, ";")) return e;
+        return f.to + 1;
+    }
+    if (starts_body) return u.skip(e);
+    // variables: every declarator up to the `;`
+    int end = e;
+    while (end < b && !u.at(end, ";")) {
+        if (u.toks[end].kind == Tk::Directive || u.at(end, "}")) break;
+        end = u.opens(end) ? u.skip(end) : end + 1;
+    }
+    if (end > b) end = b;
+    int[] commas = top_commas(u, s, end);
+    int seg = s;
+    string type = "";
+    SK kind = head.contains("typedef") ? SK::Alias : SK::Var;
+    for c in 0..(commas.len + 1) {
+        int z = c < commas.len ? commas[c] : end;
+        int name = declarator_name(u, seg, z);
+        if (name > s && !is_stmt_word(u.tx(name)) && !is_stmt_word(u.tx(s))) {
+            if (type.len == 0) type = u.src(s, name);
+            // a pointer to a function: int (*cmp)(int, int) has the type int (*)(int, int)
+            if (c == 0 && u.at(name - 1, "*") && u.at(name - 2, "(")) type = u.src(s, name) + u.src(name + 1, z);
+            Sym v = sym_new(kind, u.tx(name), ns, name, i, end < b ? end : b - 1);
+            v.type = type.trim();
+            if (head.contains("typedef")) v.type = u.src(s, z).trim();
+            v.head = head;
+            int eq = name + 1;
+            while (eq < z && !u.at(eq, "=")) eq = u.opens(eq) ? u.skip(eq) : eq + 1;
+            if (eq < z) v.body = eq + 1;
+            push_sym(u, v);
+        } else if (c == 0) {
+            break;
+        }
+        seg = z + 1;
+    }
+    return end < b && u.at(end, ";") ? end + 1 : (end > i ? end : i + 1);
+}
+
+// a script's top-level statement: everything up to its `;`, its block, or the end of its line
+int skip_statement(Unit u, int i, int b) {
+    int j = i;
+    while (j < b) {
+        if (u.at(j, ";")) return j + 1;
+        if (u.at(j, "{")) {
+            j = u.skip(j);
+            if (u.at(j, "else")) continue;
+            return j;
+        }
+        if (u.at(j, "(") || u.at(j, "[")) {
+            j = u.skip(j);
+        } else {
+            j++;
+        }
+        if (j < b && u.line_of(j) != u.line_of(j - 1)) return j;
+    }
+    return b;
+}
+
+static string[] expr_follow = ["(", ".", "=", "[", "->", "+=", "-=", "*=", "/=", "++", "--", "?.", "!", "|>"];
+
+void parse_items(Unit u, int a, int b, string ns) {
+    int i = a;
+    while (i < b) {
+        Tok t = u.toks[i];
+        if (t.kind != Tk::Ident) {
+            i = u.opens(i) ? u.skip(i) : i + 1;
+            continue;
+        }
+        string w = t.text;
+        if (w == "namespace" && u.word(i + 1)) {
+            int j = i + 1;
+            string full = ns;
+            int[] parts = [];
+            while (u.word(j)) {
+                parts.push(j);
+                j++;
+                if (!u.at(j, "::")) break;
+                j++;
+            }
+            if (u.at(j, "{")) {
+                int close = u.close(j, b - 1);
+                for p in parts {
+                    Sym s = sym_new(SK::Ns, u.tx(p), full, p, i, close);
+                    s.body = j;
+                    push_sym(u, s);
+                    full = qualify(full, u.tx(p));
+                }
+                parse_items(u, j + 1, close, full);
+                i = close + 1;
+                continue;
+            }
+        }
+        if (w == "using" && u.word(i + 1)) {
+            int j = i + 1;
+            while (j < b && !u.at(j, ";") && u.line_of(j) == t.line) j++;
+            u.usings.push(u.src(i + 1, j).replace(" ", ""));
+            i = j + 1;
+            continue;
+        }
+        if (w == "test" && i + 2 < b && u.toks[i + 1].kind == Tk::Str && u.at(i + 2, "{")) {
+            string label = u.tx(i + 1);
+            Sym s = sym_new(SK::Test, label.slice(1, label.ends_with("\"") && label.len > 1 ? label.len - 1 : label.len), ns, i + 1, i, u.close(i + 2, b - 1));
+            s.body = i + 2;
+            push_sym(u, s);
+            i = s.to + 1;
+            continue;
+        }
+        if (w == "impl") {
+            int r = parse_impl(u, i, b, ns);
+            if (r > 0) {
+                i = r;
+                continue;
+            }
+        }
+        if (w == "interface" || w == "actor") {
+            int r = parse_block_type(u, i, b, ns, w == "actor" ? SK::Actor : SK::Iface);
+            if (r > 0) {
+                i = r;
+                continue;
+            }
+        }
+        if (w == "_Static_assert") {
+            i = skip_statement(u, i, b);
+            continue;
+        }
+        if (u.script && (is_stmt_word(w) || expr_follow.contains(u.tx(i + 1)))) {
+            i = skip_statement(u, i, b);
+            continue;
+        }
+        i = parse_decl(u, i, b, ns);
+    }
+}
+
+void analyze(Unit u) {
+    u.lines = line_starts(u.text);
+    Lexer lx = lex_source(u.text, u.lines);
+    u.toks = lx.toks;
+    u.comments = lx.comments;
+    match_brackets(u);
+    u.syms = [];
+    u.incs = [];
+    u.usings = [];
+    u.decl_at = {};
+    u.locals = {};
+    u.deps = [];
+    u.deps_done = false;
+    for i in 0..u.toks.len {
+        if (u.toks[i].kind == Tk::Directive) parse_directive(u, (int)i);
+    }
+    parse_items(u, 0, u.n(), "");
+}

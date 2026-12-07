@@ -1,0 +1,292 @@
+// the LSP lifecycle, document sync, and the request dispatcher
+
+#include "std/clock.mxy"
+#include "complete.mxy"
+#include "navigate.mxy"
+#include "outline.mxy"
+#include "edit.mxy"
+
+string server_version() { return "0.1.0"; }
+
+static bool shutting_down = false;
+static bool watch_dynamic = false;
+
+Json capabilities() {
+    Json[] types = [];
+    for t in sem_types { types.push(js(t)); }
+    Json[] mods = [];
+    for m in sem_mods { mods.push(js(m)); }
+    return jo({
+            "positionEncoding": js("utf-16"),
+            "textDocumentSync": jo({ "openClose": jb(true), "change": ji(2), "save": jo({ "includeText": jb(false) }) }),
+            "completionProvider": jo({ "triggerCharacters": ja([js("."), js(":"), js(">"), js("\""), js("/")]) }),
+            "hoverProvider": jb(true),
+            "signatureHelpProvider": jo({ "triggerCharacters": ja([js("("), js(",")]) }),
+            "definitionProvider": jb(true),
+            "declarationProvider": jb(true),
+            "typeDefinitionProvider": jb(true),
+            "referencesProvider": jb(true),
+            "documentHighlightProvider": jb(true),
+            "documentSymbolProvider": jb(true),
+            "workspaceSymbolProvider": jb(true),
+            "renameProvider": jo({ "prepareProvider": jb(true) }),
+            "documentFormattingProvider": jb(true),
+            "foldingRangeProvider": jb(true),
+            "documentLinkProvider": jo({ "resolveProvider": jb(false) }),
+            "inlayHintProvider": jb(true),
+            "codeActionProvider": jo({ "codeActionKinds": ja([js("quickfix")]) }),
+            "semanticTokensProvider": jo({ "legend": jo({ "tokenTypes": ja(types), "tokenModifiers": ja(mods) }), "full": jb(true) }),
+            "workspace": jo({ "workspaceFolders": jo({ "supported": jb(true), "changeNotifications": jb(true) }) })
+        });
+}
+
+void add_root(string uri) {
+    string path = uri_to_path(uri);
+    if (path.len > 1 && path.starts_with("/") && !st.roots.contains(path)) st.roots.push(path);
+}
+
+Json on_initialize(Json? params) {
+    for f in jarr(jget(params, "workspaceFolders")) { add_root(jstr(f.get("uri"))); }
+    if (st.roots.len == 0) {
+        string root = jstr(jget(params, "rootUri"));
+        if (root.len == 0 && jstr(jget(params, "rootPath")).len > 0) root = path_to_uri(jstr(jget(params, "rootPath")));
+        if (root.len > 0) add_root(root);
+    }
+    Json? caps = jget(params, "capabilities");
+    st.snippets = jbool(jget(jget(jget(jget(caps, "textDocument"), "completion"), "completionItem"), "snippetSupport"));
+    watch_dynamic = jbool(jget(jget(jget(caps, "workspace"), "didChangeWatchedFiles"), "dynamicRegistration"));
+    Json? init = jget(params, "initializationOptions");
+    string compiler = jstr(jget(init, "compilerPath"));
+    if (compiler.len == 0) compiler = jstr(jget(jget(init, "compiler"), "path"));
+    if (compiler.len > 0) st.moxy = compiler;
+    return jo({ "capabilities": capabilities(), "serverInfo": jo({ "name": js("moxylsp"), "version": js(server_version()) }) });
+}
+
+void on_initialized() {
+    if (!watch_dynamic) return;
+    Json watchers = ja([jo({ "globPattern": js("**/*.{mxy,mxys}") }), jo({ "globPattern": js("**/moxy.yaml") })]);
+    Json reg = jo({ "id": js("moxylsp-files"), "method": js("workspace/didChangeWatchedFiles"), "registerOptions": jo({ "watchers": watchers }) });
+    send(jo({ "jsonrpc": js("2.0"), "id": js("moxylsp-register"), "method": js("client/registerCapability"), "params": jo({ "registrations": ja([reg]) }) }));
+}
+
+// the text after a change: the whole document, or a range of it replaced
+string apply_change(Unit u, Json change) {
+    string text = jstr(change.get("text"));
+    Json? range = change.get("range");
+    if (range == null) return text;
+    Json? s = jget(range, "start");
+    Json? e = jget(range, "end");
+    int a = u.offset_of(jint(jget(s, "line")), jint(jget(s, "character")));
+    int b = u.offset_of(jint(jget(e, "line")), jint(jget(e, "character")));
+    if (b < a) b = a;
+    return u.text.slice(0, a) + text + u.text.slice(b, u.text.len);
+}
+
+void mark_dirty(Unit u, double delay) {
+    u.lint_dirty = true;
+    u.changed_at = monotonic_ms() - (250.0 - delay);
+}
+
+void on_did_change(Json? params) {
+    Json? td = jget(params, "textDocument");
+    Unit? got = unit_of_uri(jstr(jget(td, "uri")));
+    if (got == null || !got.open) return;
+    Unit u = got;
+    for change in jarr(jget(params, "contentChanges")) {
+        // each range is in the text the change before it made
+        string text = apply_change(u, change);
+        u.text = text;
+        u.lines = line_starts(text);
+    }
+    u.version = jint(jget(td, "version"));
+    reindex(u, u.text);
+    // the documents open beside it see the edit through their includes
+    for v in st.units {
+        if (v.open) mark_dirty(v, 250.0);
+    }
+}
+
+void on_watched(Json? params) {
+    for change in jarr(jget(params, "changes")) {
+        string path = uri_to_path(jstr(change.get("uri")));
+        if (base_of(path) == "moxy.yaml") {
+            st.dirs_cache = {};
+            st.gen++;
+            continue;
+        }
+        if (!is_moxy_file(path)) continue;
+        if (st.by_path.has(path) || jint(change.get("type")) == 1) load_path(path);
+        if (st.by_path.has(path)) st.gen++;
+    }
+    // what an open document includes may have changed under it
+    for u in st.units {
+        if (u.open) mark_dirty(u, 0.0);
+    }
+}
+
+// how long until an edited document is checked, in ms; -1 when none is waiting
+int lint_wait() {
+    double soonest = -1.0;
+    double now = monotonic_ms();
+    for u in st.units {
+        if (!u.lint_dirty) continue;
+        double left = 250.0 - (now - u.changed_at);
+        if (left < 0.0) left = 0.0;
+        if (soonest < 0.0 || left < soonest) soonest = left;
+    }
+    return soonest < 0.0 ? -1 : (int)soonest;
+}
+
+// documents that wait for a check are checked one program at a time: a program's
+// report covers every open file in it
+void lint_pending() {
+    for i in 0..st.units.len {
+        Unit u = st.units[i];
+        if (!u.lint_dirty) continue;
+        if (!u.open) {
+            u.lint_dirty = false;
+            continue;
+        }
+        Unit root = root_of(u);
+        run_diagnostics(root);
+        // a root that is not the document's own program any more leaves it waiting
+        u.lint_dirty = false;
+    }
+}
+
+int offset_param(Unit u, Json? params) {
+    Json? pos = jget(params, "position");
+    return u.offset_of(jint(jget(pos, "line")), jint(jget(pos, "character")));
+}
+
+// a request's result; requests that answer for themselves give Json::Null after responding
+Json handle_request(string method, Json? params, Json id) {
+    if (method == "initialize") return on_initialize(params);
+    if (method == "shutdown") {
+        shutting_down = true;
+        return null_json();
+    }
+    if (method == "workspace/symbol") return on_workspace_symbols(jstr(jget(params, "query")));
+    if (!method.starts_with("textDocument/")) {
+        respond_error(id, -32601, "Method not found: \(method)");
+        return null_json();
+    }
+    // a document the editor has not opened is read from disk
+    string uri = jstr(jget(jget(params, "textDocument"), "uri"));
+    Unit? got = unit_of_uri(uri);
+    if (got == null) got = load_path(uri_to_path(uri));
+    if (got == null) return method == "textDocument/hover" || method == "textDocument/signatureHelp" || method == "textDocument/prepareRename" ? null_json() : ja([]);
+    Unit u = got;
+    if (method == "textDocument/completion") return on_completion(u, offset_param(u, params));
+    if (method == "textDocument/hover") return on_hover(u, offset_param(u, params));
+    if (method == "textDocument/signatureHelp") return on_signature(u, offset_param(u, params));
+    if (method == "textDocument/definition" || method == "textDocument/declaration") return on_definition(u, offset_param(u, params));
+    if (method == "textDocument/typeDefinition") return on_type_definition(u, offset_param(u, params));
+    if (method == "textDocument/references") return on_references(u, offset_param(u, params), jbool(jget(jget(params, "context"), "includeDeclaration")));
+    if (method == "textDocument/documentHighlight") return on_highlight(u, offset_param(u, params));
+    if (method == "textDocument/documentSymbol") return on_document_symbols(u);
+    if (method == "textDocument/foldingRange") return on_folding(u);
+    if (method == "textDocument/documentLink") return on_links(u);
+    if (method == "textDocument/semanticTokens/full") return on_semantic_tokens(u);
+    if (method == "textDocument/formatting") return on_formatting(u);
+    if (method == "textDocument/codeAction") return on_code_action(u, jget(jget(params, "context"), "diagnostics"));
+    if (method == "textDocument/inlayHint") {
+        Json? range = jget(params, "range");
+        Json? s = jget(range, "start");
+        Json? e = jget(range, "end");
+        int a = range == null ? 0 : u.offset_of(jint(jget(s, "line")), jint(jget(s, "character")));
+        int b = range == null ? (int)u.text.len : u.offset_of(jint(jget(e, "line")), jint(jget(e, "character")));
+        return on_inlay(u, a, b);
+    }
+    if (method == "textDocument/prepareRename") {
+        int t = u.tok_at(offset_param(u, params));
+        string problem = rename_problem(u, t);
+        if (problem.len > 0) {
+            respond_error(id, -32803, problem);
+            return null_json();
+        }
+        respond(id, jo({ "range": jtok(u, t), "placeholder": js(u.tx(t)) }));
+        return null_json();
+    }
+    if (method == "textDocument/rename") {
+        Json edit = on_rename(u, offset_param(u, params), jstr(jget(params, "newName")), id);
+        if (!edit.is_null()) respond(id, edit);
+        return null_json();
+    }
+    respond_error(id, -32601, "Method not found: \(method)");
+    return null_json();
+}
+
+void handle_notification(string method, Json? params) {
+    Json? td = jget(params, "textDocument");
+    if (method == "initialized") {
+        on_initialized();
+    } else if (method == "exit") {
+        mirror_remove();
+        if (!st.testing) exit(shutting_down ? 0 : 1);
+    } else if (method == "textDocument/didOpen") {
+        string uri = jstr(jget(td, "uri"));
+        if (uri.len == 0) return;
+        Unit u = open_doc(uri, jstr(jget(td, "text")), jint(jget(td, "version")));
+        mark_dirty(u, 0.0);
+    } else if (method == "textDocument/didChange") {
+        on_did_change(params);
+    } else if (method == "textDocument/didSave") {
+        // saving one file can change what the others see through their includes
+        for u in st.units {
+            if (u.open) mark_dirty(u, 0.0);
+        }
+    } else if (method == "textDocument/didClose") {
+        Unit? u = unit_of_uri(jstr(jget(td, "uri")));
+        if (u == null) return;
+        u.lint_dirty = false;
+        notify("textDocument/publishDiagnostics", jo({ "uri": js(u.uri), "diagnostics": ja([]) }));
+        close_doc(u);
+    } else if (method == "workspace/didChangeWatchedFiles") {
+        on_watched(params);
+    } else if (method == "workspace/didChangeWorkspaceFolders") {
+        for f in jarr(jget(jget(params, "event"), "added")) { add_root(jstr(f.get("uri"))); }
+        st.scanned = false;
+    }
+}
+
+static string[] self_answering = ["textDocument/prepareRename", "textDocument/rename"];
+
+void handle_message(string body) {
+    match json_parse(body) {
+        Ok(msg) => {
+            string method = jstr(msg.get("method"));
+            Json? id = msg.get("id");
+            // a reply to a request of ours
+            if (method.len == 0) return;
+            Json? params = msg.get("params");
+            if (id == null) {
+                handle_notification(method, params);
+                return;
+            }
+            Json rid = id;
+            Json result = handle_request(method, params, rid);
+            bool answered = self_answering.contains(method) || (result.is_null() && st.sent_error);
+            st.sent_error = false;
+            if (!answered) respond(rid, result);
+        }
+        Err(e) => {}
+    }
+}
+
+// read messages until the input ends; edited documents are checked once typing pauses
+void serve() {
+    while (true) {
+        int wait = lint_wait();
+        if (wait >= 0 && !input_ready(wait)) {
+            lint_pending();
+            continue;
+        }
+        string? body = read_message();
+        if (body == null) {
+            mirror_remove();
+            return;
+        }
+        handle_message(body);
+    }
+}

@@ -1,0 +1,96 @@
+// what runs the compiler: diagnostics, quick fixes, inlay hints and formatting.
+// These use the `moxy` named by MOXY_PATH, or the one on the PATH.
+
+#include "harness.mxy"
+
+test "diagnostics: errors, warnings and lint, with codes and ranges" {
+    fresh();
+    open_file("a.mxy", "ref struct Node { string name; }\n\nvoid main() {\n    string s = \"a\" + 1;\n    Node n;\n    int unused = 3;\n    print(s, n);\n}\n");
+    st.sent = [];
+    lint_pending();
+    assert_eq_str(published("a.mxy") ?? "nothing", "3:E0418 4:W0204 5:W0101");
+    Json msg = json_parse(st.sent.last()).unwrap();
+    Json[] diags = jarr(jget(msg.get("params"), "diagnostics"));
+    assert_contains(jstr(diags[0].get("message")), "cannot add a number to a string\nhelp: use interpolation");
+    assert_eq_int(jint(diags[0].get("severity")), 1);
+    assert_eq_int(jint(diags[1].get("severity")), 2);
+    assert_eq_int(jint(jget(jget(diags[2].get("range"), "end"), "character")), 14);
+    // the fixes its help lines spell out
+    Json actions = request("textDocument/codeAction", jo({ "textDocument": jo({ "uri": js(uri_of("a.mxy")) }), "context": jo({ "diagnostics": ja(diags) }) }));
+    string[] titles = [];
+    for a in jarr(actions) { titles.push(jstr(a.get("title"))); }
+    assert_eq_str(titles.join(", "), "Make it optional, Prefix with '_'");
+    done();
+}
+
+test "diagnostics: a module is checked inside the program that includes it" {
+    fresh();
+    put("main.mxy", "#include \"shape.mxy\"\n#include \"area.mxy\"\n\nvoid main() {\n    print(area(Shape::Circle(1.0)));\n}\n");
+    put("shape.mxy", "enum Shape { Circle(double r), Empty }\n");
+    // area.mxy uses Shape without including it: on its own it would not compile
+    open_file("area.mxy", "double area(Shape s) {\n    match s {\n        Circle(r) => return 3.14 * r * r,\n    }\n}\n");
+    st.sent = [];
+    lint_pending();
+    assert_eq_str(published("area.mxy") ?? "nothing", "1:E0805");
+    assert_true(published("main.mxy") == null);
+    // an unsaved edit in one open file is seen by the other
+    open_file("shape.mxy", "enum Shape { Circle(double r) }\n");
+    put("shape.mxy", "enum Shape { Circle(double r), Empty }\n");
+    st.sent = [];
+    lint_pending();
+    assert_eq_str(published("area.mxy") ?? "nothing", "");
+    assert_eq_str(published("shape.mxy") ?? "nothing", "");
+    done();
+}
+
+test "diagnostics: a file that is not open is reported, and cleared again" {
+    fresh();
+    put("lib.mxy", "int one() { return \"1\"; }\n");
+    open_file("main.mxy", "#include \"lib.mxy\"\n\nvoid main() {\n    print(one());\n}\n");
+    st.sent = [];
+    lint_pending();
+    assert_eq_str(published("lib.mxy") ?? "nothing", "0:E0403");
+    assert_eq_str(published("main.mxy") ?? "nothing", "");
+    put("lib.mxy", "int one() { return 1; }\n");
+    handle_message(json_emit(jo({ "jsonrpc": js("2.0"), "method": js("textDocument/didSave"), "params": doc("main.mxy") })));
+    st.sent = [];
+    lint_pending();
+    assert_eq_str(published("lib.mxy") ?? "nothing", "");
+    done();
+}
+
+test "diagnostics: includes found through the project's include directories" {
+    fresh();
+    put("moxy.yaml", "project:\n  name: \"p\"\n  version: \"0.1.0\"\nbuild:\n  includes:\n    - \"src\"\n");
+    put("src/lib.mxy", "int one() { return 1; }\n");
+    open_file("tests/t.mxy", "#include \"lib.mxy\"\n\nvoid main() {\n    string s = one();\n    print(s);\n}\n");
+    st.sent = [];
+    lint_pending();
+    assert_eq_str(published("tests/t.mxy") ?? "nothing", "3:E0403");
+    done();
+}
+
+test "inlay hints: the compiler's type for auto, the server's for loop variables" {
+    fresh();
+    open_file("a.mxy", "void main() {\n    auto names = [\"a\", \"b\"];\n    for i, n in names { print(i, n); }\n}\n");
+    Json hints = request("textDocument/inlayHint", jo({ "textDocument": jo({ "uri": js(uri_of("a.mxy")) }), "range": jo({ "start": jo({ "line": ji(0), "character": ji(0) }), "end": jo({ "line": ji(9), "character": ji(0) }) }) }));
+    string[] labels = [];
+    for h in jarr(hints) { labels.push("\(jint(jget(h.get("position"), "line")))\(jstr(h.get("label")))"); }
+    labels.sort();
+    assert_eq_str(labels.join(" | "), "1: string[] | 2: long | 2: string");
+    done();
+}
+
+test "formatting: one edit that leaves shared lines alone" {
+    fresh();
+    open_file("a.mxy", "void main() {\n    int x=1;\n    print( x );\n}\n");
+    Json[] edits = jarr(request("textDocument/formatting", jo({ "textDocument": jo({ "uri": js(uri_of("a.mxy")) }), "options": jo({ "tabSize": ji(4), "insertSpaces": jb(true) }) })));
+    assert_eq_int(edits.len, 1);
+    assert_eq_str(jstr(edits[0].get("newText")), "    int x = 1;\n    print(x);\n");
+    assert_eq_int(jint(jget(jget(edits[0].get("range"), "start"), "line")), 1);
+    assert_eq_int(jint(jget(jget(edits[0].get("range"), "end"), "line")), 3);
+    // formatted text needs no edit
+    open_file("b.mxy", "void main() {\n    print(1);\n}\n");
+    assert_eq_int(jarr(request("textDocument/formatting", jo({ "textDocument": jo({ "uri": js(uri_of("b.mxy")) }), "options": jo({}) }))).len, 0);
+    done();
+}

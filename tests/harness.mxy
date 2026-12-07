@@ -1,0 +1,130 @@
+// what the tests share: the whole server, driven through handle_message with its
+// replies kept in memory, and a workspace of files in a temporary directory
+
+#include "server.mxy"
+#include "std/test.mxy"
+
+static int next_id = 1;
+static string work = "";
+
+// a fresh server over an empty temporary workspace
+void fresh() {
+    store_reset();
+    st.testing = true;
+    st.moxy = process::env_get("MOXY_PATH") ?? "moxy";
+    work = fs::make_temp_dir("moxylsp-test").unwrap();
+    // the workspace by its real path, as an editor names it
+    char *real = realpath(work, NULL);
+    if (real != NULL) {
+        work = string(real);
+        free(real);
+    }
+    string init = json_emit(jo({ "jsonrpc": js("2.0"), "id": ji(0), "method": js("initialize"), "params": jo({ "rootUri": js(path_to_uri(work)), "capabilities": jo({}) }) }));
+    handle_message(init);
+    st.sent = [];
+}
+
+void done() {
+    fs::remove_all(work);
+    mirror_remove();
+}
+
+// the diagnostics published for a file since the last request, as "line:code" each; null when none were published
+string? published(string name) {
+    string? out = null;
+    for body in st.sent {
+        Json msg = json_parse(body).unwrap();
+        if (jstr(msg.get("method")) != "textDocument/publishDiagnostics") continue;
+        Json? params = msg.get("params");
+        if (jstr(jget(params, "uri")) != uri_of(name)) continue;
+        string[] items = [];
+        for d in jarr(jget(params, "diagnostics")) { items.push("\(jint(jget(jget(d.get("range"), "start"), "line"))):\(jstr(d.get("code")))"); }
+        out = items.join(" ");
+    }
+    return out;
+}
+
+string uri_of(string name) { return path_to_uri(join_path(work, name)); }
+
+void put(string name, string text) {
+    fs::mkdir_all(dir_of(join_path(work, name)));
+    fs::write_text(join_path(work, name), text).unwrap();
+}
+
+// a file written to the workspace and opened in the editor
+void open_file(string name, string text) {
+    put(name, text);
+    handle_message(json_emit(jo({ "jsonrpc": js("2.0"), "method": js("textDocument/didOpen"), "params": jo({ "textDocument": jo({ "uri": js(uri_of(name)), "languageId": js("moxy"), "version": ji(1), "text": js(text) }) }) })));
+}
+
+// the reply to a request: its result, or its error object
+Json request(string method, Json params) {
+    int id = next_id;
+    next_id++;
+    st.sent = [];
+    handle_message(json_emit(jo({ "jsonrpc": js("2.0"), "id": ji(id), "method": js(method), "params": params })));
+    for body in st.sent {
+        Json msg = json_parse(body).unwrap();
+        if (jint(msg.get("id")) != id || msg.has("method")) continue;
+        return msg.get("result") ?? msg.get("error") ?? Json::Null;
+    }
+    panic("no reply to \(method)");
+    return Json::Null;
+}
+
+// the position `delta` characters into the nth occurrence of `needle` in a file's text
+Json at(string name, string needle, int nth, int delta) {
+    string text = fs::read_text(join_path(work, name)).unwrap();
+    long i = -1;
+    int seen = 0;
+    while (seen < nth) {
+        long found = text.slice(i + 1, text.len).find(needle);
+        if (found < 0) panic("'\(needle)' is not in \(name)");
+        i = i + 1 + found;
+        seen++;
+    }
+    i += delta;
+    int line = 0;
+    long start = 0;
+    for k in 0..i {
+        if (text[k] == '\n') {
+            line++;
+            start = k + 1;
+        }
+    }
+    return jo({ "textDocument": jo({ "uri": js(uri_of(name)) }), "position": jo({ "line": ji(line), "character": ji(i - start) }) });
+}
+
+Json doc(string name) { return jo({ "textDocument": jo({ "uri": js(uri_of(name)) }) }); }
+
+string hover_text(string name, string needle) { return jstr(jget(jget(request("textDocument/hover", at(name, needle, 1, 0)), "contents"), "value")); }
+
+// the labels of the completion items at the end of the first `needle`
+string[] completions(string name, string needle) {
+    string[] out = [];
+    for item in jarr(jget(request("textDocument/completion", at(name, needle, 1, (int)needle.len)), "items")) { out.push(jstr(item.get("label"))); }
+    return out;
+}
+
+// "line:character" of each location in a reply, with the file's name
+string[] places(Json locations) {
+    string[] out = [];
+    for l in jarr(locations) {
+        Json? s = jget(l.get("range"), "start");
+        out.push("\(base_of(uri_to_path(jstr(l.get("uri"))))):\(jint(jget(s, "line"))):\(jint(jget(s, "character")))");
+    }
+    out.sort();
+    return out;
+}
+
+void assert_has(string[] list, string want) {
+    if (!list.contains(want)) panic("expected \(want) in \(list)");
+}
+
+void assert_lacks(string[] list, string unwanted) {
+    if (list.contains(unwanted)) panic("did not expect \(unwanted) in \(list)");
+}
+
+void assert_contains(string text, string part) {
+    if (!text.contains(part)) panic("expected '\(part)' in:\n\(text)");
+}

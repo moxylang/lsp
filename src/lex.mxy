@@ -1,0 +1,235 @@
+// tokens of a source: words, numbers, string and char literals, punctuators and
+// preprocessor lines. An interpolated string is split at each \( ... ), and the
+// tokens inside come between its pieces. Comments are kept beside the tokens.
+
+#include "util.mxy"
+
+enum Tk { Ident, Num, Str, Chr, Punct, Directive }
+
+// byte offsets into the source; `line` counts from 0
+struct Tok {
+    Tk kind;
+    int start;
+    int end;
+    int line;
+    int link; // a string literal's first piece holds the index of its last, and the last of its first; -1 elsewhere
+    string text;
+}
+
+// a comment; `doc` for /// and /** */
+struct Span {
+    int start;
+    int end;
+    bool doc;
+}
+
+ref struct Lexer {
+    string p;
+    int i;
+    Tok[] toks;
+    Span[] comments;
+}
+
+static string[] punct3 = ["...", "..=", "<<=", ">>="];
+static string[] punct2 = ["->", "=>", "::", "..", "|>", "?.", "??", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<"];
+
+impl Lexer {
+    int at(int k) { return byte_at(self.p, k); }
+
+    void tok(Tk kind, int a, int b) { self.toks.push(Tok{ .kind = kind, .start = a, .end = b, .line = 0, .link = -1, .text = self.p.slice(a, b) }); }
+
+    // the pieces of one literal know each other
+    void link_pieces(int first) {
+        int last = (int)self.toks.len - 1;
+        self.toks[first].link = last;
+        self.toks[last].link = first;
+    }
+
+    void string_lit() {
+        int seg = self.i;
+        int first = (int)self.toks.len;
+        self.i++;
+        while (self.at(self.i) != 0 && self.at(self.i) != '\n') {
+            int c = self.at(self.i);
+            if (c == '\\') {
+                if (self.at(self.i + 1) == '(') {
+                    self.tok(Tk::Str, seg, self.i);
+                    self.i += 2;
+                    self.run(true);
+                    seg = self.i;
+                    continue;
+                }
+                if (self.at(self.i + 1) != 0) self.i++;
+            } else if (c == '"') {
+                self.i++;
+                self.tok(Tk::Str, seg, self.i);
+                self.link_pieces(first);
+                return;
+            }
+            self.i++;
+        }
+        self.tok(Tk::Str, seg, self.i);
+        self.link_pieces(first);
+    }
+
+    void char_lit() {
+        int a = self.i;
+        self.i++;
+        while (self.at(self.i) != 0 && self.at(self.i) != '\'' && self.at(self.i) != '\n') {
+            if (self.at(self.i) == '\\' && self.at(self.i + 1) != 0) self.i++;
+            self.i++;
+        }
+        if (self.at(self.i) == '\'') self.i++;
+        self.tok(Tk::Chr, a, self.i);
+    }
+
+    void directive() {
+        int a = self.i;
+        while (self.at(self.i) != 0 && self.at(self.i) != '\n') {
+            if (self.at(self.i) == '\\' && self.at(self.i + 1) == '\n') self.i++;
+            if (self.at(self.i) == '/' && self.at(self.i + 1) == '/') break;
+            self.i++;
+        }
+        int b = self.i;
+        while (b > a && is_blank(self.at(b - 1))) b--;
+        self.tok(Tk::Directive, a, b);
+    }
+
+    void comment() {
+        int a = self.i;
+        if (self.at(self.i + 1) == '/') {
+            while (self.at(self.i) != 0 && self.at(self.i) != '\n') self.i++;
+            bool doc = self.at(a + 2) == '/' && self.at(a + 3) != '/';
+            self.comments.push(Span{ .start = a, .end = self.i, .doc = doc });
+            return;
+        }
+        self.i += 2;
+        while (self.at(self.i) != 0 && !(self.at(self.i) == '*' && self.at(self.i + 1) == '/')) self.i++;
+        if (self.at(self.i) != 0) self.i += 2;
+        bool doc = self.at(a + 2) == '*' && self.at(a + 3) != '/';
+        self.comments.push(Span{ .start = a, .end = self.i, .doc = doc });
+    }
+
+    void number() {
+        int a = self.i;
+        while (true) {
+            int c = self.at(self.i);
+            if (word_char(c)) {
+                self.i++;
+                // an exponent's sign belongs to the number
+                bool hex = self.at(a) == '0' && (self.at(a + 1) == 'x' || self.at(a + 1) == 'X');
+                bool exp = hex ? (c == 'p' || c == 'P') : (c == 'e' || c == 'E');
+                if (exp && (self.at(self.i) == '+' || self.at(self.i) == '-')) self.i++;
+            } else if (c == '.' && self.at(self.i + 1) != '.') {
+                self.i++;
+            } else {
+                break;
+            }
+        }
+        self.tok(Tk::Num, a, self.i);
+    }
+
+    void punct() {
+        int a = self.i;
+        for w in punct3 {
+            if (self.at(a) == w[0] && self.at(a + 1) == w[1] && self.at(a + 2) == w[2]) {
+                self.i += 3;
+                self.tok(Tk::Punct, a, self.i);
+                return;
+            }
+        }
+        for w in punct2 {
+            if (self.at(a) == w[0] && self.at(a + 1) == w[1]) {
+                // `?.5` is a conditional and a number, not an optional access
+                if (w == "?." && is_digit(self.at(a + 2))) continue;
+                self.i += 2;
+                self.tok(Tk::Punct, a, self.i);
+                return;
+            }
+        }
+        self.i++;
+        // a byte of a UTF-8 sequence outside any literal: take the whole character
+        if (self.at(a) >= 0x80) {
+            while ((self.at(self.i) & 0xC0) == 0x80) self.i++;
+        }
+        self.tok(Tk::Punct, a, self.i);
+    }
+
+    // tokens up to the end of input, or inside an interpolation up to its closing paren
+    void run(bool nested) {
+        int depth = 0;
+        bool bol = !nested;
+        while (true) {
+            int c = self.at(self.i);
+            if (c == 0) return;
+            if (c == '\n') {
+                if (nested) return;
+                bol = true;
+                self.i++;
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') {
+                self.i++;
+                continue;
+            }
+            if (c == '/' && (self.at(self.i + 1) == '/' || self.at(self.i + 1) == '*')) {
+                self.comment();
+                continue;
+            }
+            if (c == '#' && bol) {
+                if (self.i == 0 && self.at(1) == '!') {
+                    while (self.at(self.i) != 0 && self.at(self.i) != '\n') self.i++;
+                    self.comments.push(Span{ .start = 0, .end = self.i, .doc = false });
+                    continue;
+                }
+                self.directive();
+                continue;
+            }
+            bol = false;
+            if (nested) {
+                if (c == '(') depth++;
+                if (c == ')') {
+                    if (depth == 0) {
+                        self.i++;
+                        return;
+                    }
+                    depth--;
+                }
+            }
+            if (c == '"') {
+                self.string_lit();
+            } else if (c == '\'') {
+                self.char_lit();
+            } else if (word_start(c)) {
+                int a = self.i;
+                while (word_char(self.at(self.i))) self.i++;
+                self.tok(Tk::Ident, a, self.i);
+            } else if (is_digit(c) || (c == '.' && is_digit(self.at(self.i + 1)))) {
+                self.number();
+            } else {
+                self.punct();
+            }
+        }
+    }
+}
+
+// the byte offset of each line start
+int[] line_starts(string text) {
+    int[] lines = [0];
+    for i in 0..text.len {
+        if (text[i] == '\n') lines.push((int)i + 1);
+    }
+    return lines;
+}
+
+Lexer lex_source(string text, int[] lines) {
+    Lexer lx = Lexer{ .p = text, .i = 0, .toks = [], .comments = [] };
+    lx.run(false);
+    int line = 0;
+    for i in 0..lx.toks.len {
+        int start = lx.toks[i].start;
+        while (line + 1 < lines.len && lines[line + 1] <= start) line++;
+        lx.toks[i].line = line;
+    }
+    return lx;
+}

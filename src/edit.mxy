@@ -1,0 +1,119 @@
+// formatting, inlay type hints and quick fixes
+
+#include "diagnose.mxy"
+#include "resolve.mxy"
+
+Json text_edit(Unit u, int a, int b, string text) { return jo({ "range": jrange(u, a, b), "newText": js(text) }); }
+
+// one edit that turns the unit's text into what `moxy fmt` writes; the lines they share at both ends stay
+Json on_formatting(Unit u) {
+    string? out = formatted(u);
+    if (out == null || out == u.text) return ja([]);
+    string[] old = u.text.split("\n");
+    string[] now = out.split("\n");
+    long head = 0;
+    while (head < old.len && head < now.len && old[head] == now[head]) head++;
+    long tail = 0;
+    while (tail < old.len - head && tail < now.len - head && old[old.len - 1 - tail] == now[now.len - 1 - tail]) tail++;
+    string[] middle = now.slice(head, now.len - tail);
+    string text = middle.join("\n");
+    // the replaced lines end before the first shared line of the tail, so their newline goes with them
+    bool to_end = tail == 0;
+    if (!to_end && middle.len > 0) text += "\n";
+    Json start = jo({ "line": ji(head), "character": ji(0) });
+    Json end = to_end ? jpos(u, (int)u.text.len) : jo({ "line": ji(old.len - tail), "character": ji(0) });
+    return ja([jo({ "range": jo({ "start": start, "end": end }), "newText": js(text) })]);
+}
+
+Json hint(Unit u, int offset, string type) { return jo({ "position": jpos(u, offset), "label": js(": " + type), "kind": ji(1), "paddingLeft": jb(false) }); }
+
+// the type of every `auto` local, loop variable and pattern binding between two offsets
+Json on_inlay(Unit u, int from, int to) {
+    prepare(u);
+    load_auto_types(u);
+    Json[] out = [];
+    map[int, bool] seen = {};
+    for offset in u.auto_types.keys() {
+        if (offset < from || offset > to) continue;
+        int t = u.tok_at(offset);
+        if (t < 0 || !u.word(t)) continue;
+        seen[t] = true;
+        out.push(hint(u, u.toks[t].end, u.auto_types[offset]));
+    }
+    for si, s in u.syms {
+        if (s.body < 0 || (s.kind != SK::Func && s.kind != SK::Method && s.kind != SK::Test)) continue;
+        if (u.toks[s.to].end < from || u.toks[s.from].start > to) continue;
+        Ctx c = Ctx{ .u = u, .fn = (int)si, .depth = 0 };
+        for l in locals_of(u, (int)si) {
+            if (l.how < 2 || seen.has(l.tok)) continue;
+            int at = u.toks[l.tok].end;
+            if (at < from || at > to) continue;
+            string type = local_type(c, l);
+            if (type.len > 0 && type.len < 48) out.push(hint(u, at, type));
+        }
+    }
+    return ja(out);
+}
+
+Json quick_fix(Unit u, string title, Json diag, Json[] edits) {
+    return jo({ "title": js(title), "kind": js("quickfix"), "diagnostics": ja([diag]), "edit": jo({ "changes": jo({ u.uri: ja(edits) }) }) });
+}
+
+// the fixes a diagnostic's `help:` line spells out; [a, b) is its range in bytes
+Json[] fixes_for(Unit u, Json d, string help, int a, int b) {
+    string text = u.text;
+    if (help.starts_with("add ';' at the end")) return [quick_fix(u, "Add ';'", d, [text_edit(u, a, a, ";")])];
+    if (help.starts_with("unclosed '") && help.contains("add '")) {
+        long q = help.find("add '") + 5;
+        string c = help.slice(q, q + 1);
+        return [quick_fix(u, "Add '\(c)'", d, [text_edit(u, a, a, c)])];
+    }
+    if (help.starts_with("did you mean '")) {
+        string rest = help.slice(14, help.len);
+        long e = rest.find("'");
+        if (e <= 0 || !is_word(text.slice(a, b))) return [];
+        string name = rest.slice(0, e);
+        return [quick_fix(u, "Change to '\(name)'", d, [text_edit(u, a, b, name)])];
+    }
+    if (help.starts_with("make it weak: ")) {
+        int start = a;
+        while (start > 0 && text[start - 1] != ';' && text[start - 1] != '{' && text[start - 1] != '}' && text[start - 1] != '\n') start--;
+        while (start < a && is_blank(byte_at(text, start))) start++;
+        return [quick_fix(u, "Make the field weak", d, [text_edit(u, start, start, "weak ")]), quick_fix(u, "Keep the field strong", d, [text_edit(u, start, start, "strong ")])];
+    }
+    if (help.starts_with("or unwrap it with '!'")) {
+        if (a == 0 || text[a - 1] != '.') return [];
+        return [quick_fix(u, "Unwrap with '!'", d, [text_edit(u, a - 1, a - 1, "!")]), quick_fix(u, "Reach it with '?.'", d, [text_edit(u, a - 1, a - 1, "?")])];
+    }
+    if (help.starts_with("make it optional: ")) {
+        int at = a;
+        while (at > 0 && is_blank(byte_at(text, at - 1))) at--;
+        if (at == a || at == 0 || text[at - 1] == '?') return [];
+        return [quick_fix(u, "Make it optional", d, [text_edit(u, at, at, "?")])];
+    }
+    if (help.starts_with("convert with string(value)")) {
+        string operand = text.slice(a, b);
+        if (b <= a || operand.contains(" ")) return [];
+        return [quick_fix(u, "Wrap in string(...)", d, [text_edit(u, a, b, "string(\(operand))")])];
+    }
+    return [];
+}
+
+Json on_code_action(Unit u, Json? diagnostics) {
+    Json[] out = [];
+    for d in jarr(diagnostics) {
+        string msg = jstr(d.get("message"));
+        Json? range = d.get("range");
+        Json? s = jget(range, "start");
+        Json? e = jget(range, "end");
+        int a = u.offset_of(jint(jget(s, "line")), jint(jget(s, "character")));
+        int b = u.offset_of(jint(jget(e, "line")), jint(jget(e, "character")));
+        long h = msg.find("\nhelp: ");
+        if (h >= 0) {
+            for f in fixes_for(u, d, msg.slice(h + 7, msg.len), a, b) { out.push(f); }
+        }
+        // an unused variable can say so
+        if (msg.starts_with("unused variable '") && b > a && is_word(u.text.slice(a, b)) && !u.text.slice(a, b).starts_with("_")) out.push(quick_fix(u, "Prefix with '_'", d, [text_edit(u, a, a, "_")]));
+    }
+    return ja(out);
+}

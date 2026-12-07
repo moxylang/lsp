@@ -1,0 +1,263 @@
+// what is read off the unit's shape: document and workspace symbols, folding
+// ranges, include links, semantic tokens
+
+#include "resolve.mxy"
+#include "rpc.mxy"
+#include "describe.mxy"
+
+bool holds_members(SK k) { return k == SK::Ns || k == SK::Struct || k == SK::Union || k == SK::Enum || k == SK::Impl || k == SK::Iface || k == SK::Actor; }
+
+ref struct Walk {
+    int at;
+}
+
+// the symbols from w.at on that lie inside tokens [from, to], as a tree
+Json[] symbol_tree(Unit u, Walk w, int from, int to) {
+    Json[] out = [];
+    while (w.at < u.syms.len) {
+        Sym s = u.syms[w.at];
+        if (s.from < from || s.to > to) break;
+        int index = w.at;
+        w.at++;
+        Json[] kids = [];
+        if (holds_members(s.kind)) kids = symbol_tree(u, w, s.from, s.to);
+        int a = u.toks[s.from].start;
+        int b = u.toks[s.to].end;
+        int na = s.name_start < a || s.name_end > b ? a : s.name_start;
+        int nb = s.name_start < a || s.name_end > b ? a : s.name_end;
+        string name = s.kind == SK::Impl ? sym_line(s) : s.kind == SK::Test ? "test \"\(s.name)\"" : s.name;
+        string detail = s.kind == SK::Func || s.kind == SK::Method ? "\(s.type) (\(s.params))" : s.kind == SK::Var || s.kind == SK::Field ? s.type : s.kind == SK::Variant && s.callable ? "(\(s.params))" : "";
+        map[string, Json] m = { "name": js(name.len > 0 ? name : "?"), "kind": ji(symbol_kind(u.syms[index])), "range": jrange(u, a, b), "selectionRange": jrange(u, na, nb) };
+        if (detail.len > 0) m["detail"] = js(detail);
+        if (kids.len > 0) m["children"] = ja(kids);
+        out.push(jo(m));
+    }
+    return out;
+}
+
+Json on_document_symbols(Unit u) {
+    Walk w = Walk{ .at = 0 };
+    Json[] out = [];
+    // a symbol that does not nest (a macro inside a function) still gets listed
+    while (w.at < u.syms.len) {
+        for j in symbol_tree(u, w, u.syms[w.at].from, u.n()) { out.push(j); }
+    }
+    return ja(out);
+}
+
+Json on_workspace_symbols(string query) {
+    ensure_names();
+    Json[] out = [];
+    for u in st.units {
+        if (u.is_std) continue;
+        for s in u.syms {
+            if (s.kind == SK::Impl || s.kind == SK::Field || s.kind == SK::Test) continue;
+            if (!fuzzy_match(query, s.name)) continue;
+            map[string, Json] m = { "name": js(s.name), "kind": ji(symbol_kind(s)), "location": jloc(u, s.name_start, s.name_end) };
+            if (s.scope.len > 0) m["containerName"] = js(s.scope);
+            out.push(jo(m));
+            if (out.len >= 400) return ja(out);
+        }
+    }
+    return ja(out);
+}
+
+Json fold(int a, int b, string kind) {
+    map[string, Json] m = { "startLine": ji(a), "endLine": ji(b) };
+    if (kind.len > 0) m["kind"] = js(kind);
+    return jo(m);
+}
+
+Json on_folding(Unit u) {
+    Json[] out = [];
+    for i in 0..u.n() {
+        if (!u.at((int)i, "{") && !u.at((int)i, "[") && !u.at((int)i, "(")) continue;
+        int c = u.pair[i];
+        if (c < 0 || u.toks[c].line <= u.toks[i].line + 1 && u.at((int)i, "(")) continue;
+        if (c >= 0 && u.toks[c].line > u.toks[i].line) out.push(fold(u.toks[i].line, u.toks[c].line - 1, ""));
+    }
+    // comments: a block, or a run of line comments
+    long k = 0;
+    while (k < u.comments.len) {
+        Span c = u.comments[k];
+        int a = u.pos_of(c.start).line;
+        int b = u.pos_of(c.end).line;
+        long j = k + 1;
+        if (byte_at(u.text, c.start + 1) == '/') {
+            while (j < u.comments.len && byte_at(u.text, u.comments[j].start + 1) == '/' && u.pos_of(u.comments[j].start).line == b + 1 && u.text.slice(u.comments[j - 1].end, u.comments[j].start).trim().len == 0) {
+                b++;
+                j++;
+            }
+        }
+        if (b > a) out.push(fold(a, b, "comment"));
+        k = j;
+    }
+    // a run of includes
+    long n = 0;
+    while (n < u.incs.len) {
+        int a = u.toks[u.incs[n].tok].line;
+        int b = a;
+        long j = n + 1;
+        while (j < u.incs.len && u.toks[u.incs[j].tok].line == b + 1) {
+            b++;
+            j++;
+        }
+        if (b > a) out.push(fold(a, b, "imports"));
+        n = j;
+    }
+    return ja(out);
+}
+
+Json on_links(Unit u) {
+    Json[] out = [];
+    for inc in u.incs {
+        Unit? target = resolve_include(u, inc.target);
+        if (target == null) continue;
+        Tok t = u.toks[inc.tok];
+        long at = t.text.find(inc.target);
+        if (at < 0) continue;
+        out.push(jo({ "range": jrange(u, t.start + (int)at, t.start + (int)at + (int)inc.target.len), "target": js(unit_uri(target)), "tooltip": js(short_path(target)) }));
+    }
+    return ja(out);
+}
+
+// ---- semantic tokens ----
+
+static string[] sem_types = ["namespace", "type", "struct", "enum", "interface", "typeParameter", "parameter", "variable", "property", "enumMember", "function", "method", "macro", "keyword"];
+static string[] sem_mods = ["declaration", "static", "readonly", "defaultLibrary"];
+
+static string[] kw_always = ["defer", "await", "namespace", "using", "impl", "interface", "self", "Self", "dyn", "weak", "unowned", "strong"];
+static string[] lib_types = ["map", "Result", "Future", "chan"];
+static string[] lib_ctors = ["Ok", "Err", "Some", "None"];
+
+int sem_of_kind(SK k) {
+    match k {
+        SK::Func => return 10,
+        SK::Method => return 11,
+        SK::Struct => return 2,
+        SK::Union => return 2,
+        SK::Enum => return 3,
+        SK::Variant => return 9,
+        SK::Const => return 9,
+        SK::Field => return 8,
+        SK::Iface => return 4,
+        SK::Actor => return 1,
+        SK::Alias => return 1,
+        SK::Var => return 7,
+        SK::Macro => return 12,
+        SK::Ns => return 0,
+        SK::Test => return -1,
+        SK::Impl => return -1,
+    }
+}
+
+// the token type of a name that is not a declaration, a member or a local; -1 to leave it to the editor
+int sem_global(Unit u, int i, string w) {
+    Ref[] rs = st.names.get_or(w, []);
+    bool qualified = u.at(i - 1, "::");
+    int found = -1;
+    for r in rs {
+        Sym s = sym_of(r);
+        if (is_member_kind(s.kind) && !qualified && s.kind != SK::Variant) continue;
+        if (s.kind == SK::Field) continue;
+        if (s.kind == SK::Variant && !qualified && find_word(w) != null) continue;
+        int k = sem_of_kind(s.kind);
+        // a type is a better reading than a variable of the same name
+        if (found < 0 || is_type_kind(s.kind)) found = k;
+        if (r.unit == u.id) break;
+    }
+    return found;
+}
+
+Json on_semantic_tokens(Unit u) {
+    prepare(u);
+    int n = u.n();
+    // the function each token is in, and the type parameters in force there
+    int[] fn_of = [];
+    string[][] tparams = [];
+    while (fn_of.len < n) {
+        fn_of.push(-1);
+        tparams.push([]);
+    }
+    for si, s in u.syms {
+        bool generic = s.tparams.len > 0;
+        bool body = s.body >= 0 && (s.kind == SK::Func || s.kind == SK::Method || s.kind == SK::Test);
+        if (!generic && !body) continue;
+        string[] names = generic ? tparam_names(s.tparams) : [];
+        for (int k = s.from; k <= s.to && k < n; k++) {
+            if (body) fn_of[k] = (int)si;
+            if (generic) tparams[k] = tparams[k] + names;
+        }
+    }
+    int[] data = [];
+    int last_line = 0;
+    int last_col = 0;
+    for i in 0..n {
+        Tok t = u.toks[i];
+        if (t.kind != Tk::Ident) continue;
+        string w = t.text;
+        int kind = -1;
+        int mods = 0;
+        string prev = u.tx((int)i - 1);
+        bool after_punct = i > 0 && u.toks[i - 1].kind == Tk::Punct;
+        bool call = u.at((int)i + 1, "(");
+        if (u.decl_at.has((int)i)) {
+            Sym s = u.syms[u.decl_at[(int)i]];
+            kind = sem_of_kind(s.kind);
+            mods = 1 | (s.head.contains("static") ? 2 : 0);
+        } else if (after_punct && (prev == "." || prev == "?." || prev == "->")) {
+            kind = call ? 11 : 8;
+        } else if (tparams[i].contains(w)) {
+            kind = 5;
+        } else if (kw_always.contains(w) && !(after_punct && prev == "::")) {
+            kind = 13;
+        } else if (w == "match" && !match_follow.contains(u.tx((int)i + 1))) {
+            kind = 13;
+        } else if (w == "in" && u.word((int)i - 1) && (u.at((int)i - 2, "for") || u.at((int)i - 2, ","))) {
+            kind = 13;
+        } else if ((w == "ref" || w == "shared") && (u.at((int)i + 1, "struct") || u.at((int)i + 1, "ref"))) {
+            kind = 13;
+        } else if ((w == "async" && (u.word((int)i + 1) || call)) || (w == "actor" && u.word((int)i + 1) && u.at((int)i + 2, "{")) || (w == "test" && i + 1 < n && u.toks[i + 1].kind == Tk::Str)) {
+            kind = 13;
+        } else if ((w == "gate" || w == "spawn" || w == "select") && u.at((int)i + 1, "{")) {
+            kind = 13;
+        } else if ((w == "lock" && call) || (w == "parallel" && u.at((int)i + 1, "for")) || (w == "fn" && (call || u.at((int)i + 1, "?")))) {
+            kind = 13;
+        } else if (lib_types.contains(w) && (u.at((int)i + 1, "<") || u.at((int)i + 1, "["))) {
+            kind = 1;
+            mods = 8;
+        } else if (c_words.contains(w) || is_stmt_word(w)) {
+            kind = -1;
+        } else {
+            int f = fn_of[i];
+            int li = f >= 0 && !(after_punct && prev == "::") ? find_local(locals_of(u, f), w, (int)i) : -1;
+            if (li >= 0) {
+                Local l = locals_of(u, f)[li];
+                kind = l.param ? 6 : 7;
+                if (l.tok == i) mods = 1;
+            } else if (lib_ctors.contains(w) && sem_global(u, (int)i, w) < 0) {
+                kind = 9;
+                mods = 8;
+            } else {
+                kind = sem_global(u, (int)i, w);
+                if (kind < 0 && call && find_builtin_func(w) != null) {
+                    kind = 10;
+                    mods = 8;
+                }
+            }
+        }
+        if (kind < 0) continue;
+        int col = u.pos_of(t.start).ch;
+        int len = u.pos_of(t.end).ch - col;
+        data.push(t.line - last_line);
+        data.push(t.line == last_line ? col - last_col : col);
+        data.push(len);
+        data.push(kind);
+        data.push(mods);
+        last_line = t.line;
+        last_col = col;
+    }
+    Json[] out = [];
+    for d in data { out.push(ji(d)); }
+    return jo({ "data": ja(out) });
+}

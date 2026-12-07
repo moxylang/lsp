@@ -1,0 +1,182 @@
+// what a name at a given token means: a declaration, a local, or something built in
+
+#include "types.mxy"
+
+struct Res {
+    int kind; // 0 nothing, 1 declarations, 2 a local, 3 built in
+    Ref[] refs;
+    Local local;
+    int fn; // kind 2: the function the local belongs to
+    string type; // the type of the named thing, when known
+    string sig; // kind 3: how it is written
+    string doc;
+    bool loose; // kind 1: matched by name alone, the receiver's type is unknown
+}
+
+Res res_none() {
+    return Res{ .kind = 0, .refs = [], .local = Local{ .name = "", .type = "", .tok = -1, .from = 0, .to = 0, .param = false, .how = 0, .init = -1, .ctor = "", .arg = 0 }, .fn = -1, .type = "", .sig = "", .doc = "", .loose = false };
+}
+
+Res res_syms(Ref[] refs, string type) {
+    Res r = res_none();
+    if (refs.len == 0) return r;
+    r.kind = 1;
+    r.refs = refs;
+    r.type = type;
+    return r;
+}
+
+Res res_builtin(string sig, string doc, string type) {
+    Res r = res_none();
+    r.kind = 3;
+    r.sig = sig;
+    r.doc = doc;
+    r.type = type;
+    return r;
+}
+
+// the type a struct literal's designator at token t belongs to: Point{ .x = 1 } or Point p = { .x = 1 }
+string literal_type(Ctx c, int t) {
+    Unit u = c.u;
+    int g = -1;
+    int m = t - 1;
+    while (m >= 0) {
+        if (u.at(m, "}") || u.at(m, ")") || u.at(m, "]")) {
+            int o = u.close(m, -1);
+            if (o < 0) return "";
+            m = o - 1;
+            continue;
+        }
+        if (u.at(m, "{")) {
+            g = m;
+            break;
+        }
+        if (u.at(m, ";")) return "";
+        m--;
+    }
+    if (g <= 0) return "";
+    int z = g - 1;
+    if (u.at(z, ">")) {
+        int lt = angle_open(u, z, z > 64 ? z - 64 : 0);
+        if (lt > 0) z = lt - 1;
+    }
+    if (u.word(z) && !is_stmt_word(u.tx(z))) {
+        int a = z;
+        while (u.at(a - 1, "::") && u.word(a - 2)) a -= 2;
+        string name = u.src(a, g);
+        if (name == "Self") return self_type(u, t);
+        return name;
+    }
+    // an initializer: the declared variable gives the type
+    if (u.at(z, "=") && u.word(z - 1)) {
+        int li = find_local(locals_of(u, c.fn), u.tx(z - 1), z - 1);
+        if (li >= 0) return local_type(c, locals_of(u, c.fn)[li]);
+        if (u.decl_at.has(z - 1)) return u.syms[u.decl_at[z - 1]].type;
+    }
+    return "";
+}
+
+string sym_type(Sym s) {
+    if (s.kind == SK::Var || s.kind == SK::Field || s.kind == SK::Const || s.kind == SK::Variant) return s.type;
+    if (is_type_kind(s.kind)) return qualify(s.scope, s.name);
+    return "";
+}
+
+Res resolve(Unit u, int t) {
+    if (!u.word(t)) return res_none();
+    string name = u.tx(t);
+    Ctx c = ctx_at(u, t);
+    if (u.decl_at.has(t)) {
+        Ref own = Ref{ .unit = u.id, .sym = u.decl_at[t] };
+        return res_syms([own], sym_type(u.syms[own.sym]));
+    }
+    bool after_punct = t > 0 && u.toks[t - 1].kind == Tk::Punct;
+    string prev = after_punct ? u.tx(t - 1) : "";
+    if (prev == "." || prev == "?." || prev == "->") {
+        bool designator = prev == "." && (u.at(t - 2, "{") || u.at(t - 2, ","));
+        string recv = designator ? literal_type(c, t - 1) : type_before(c, t - 2);
+        Mem m = member(c, recv, name, t);
+        if (m.ok && m.builtin) return res_builtin(m.sig, m.doc, m.type);
+        if (m.ok) return res_syms([m.ref], m.type);
+        if (ty_core(recv).len > 0) return res_none();
+        // the receiver's type is unknown: every member of that name is a candidate
+        Ref[] all = [];
+        for r in named(name) {
+            SK k = sym_of(r).kind;
+            if (k == SK::Field || k == SK::Method) all.push(r);
+        }
+        Res loose = res_syms(ranked(u, all), "");
+        loose.loose = true;
+        return loose;
+    }
+    if (prev == "::") {
+        int q = t - 2;
+        if (u.at(q, ">")) {
+            int lt = angle_open(u, q, q > 64 ? q - 64 : 0);
+            if (lt > 0) q = lt - 1;
+        }
+        string qual = "";
+        if (u.word(q)) {
+            int a = q;
+            qual = u.tx(q);
+            while (u.at(a - 1, "::") && u.word(a - 2)) {
+                a -= 2;
+                qual = u.tx(a) + "::" + qual;
+            }
+        }
+        if (qual == "Self") qual = ty_base(self_type(u, t));
+        if (qual.len == 0) return res_none();
+        Ref[] rs = lookup_path(u, t, qual, name);
+        return res_syms(rs, rs.len > 0 ? sym_type(sym_of(rs[0])) : "");
+    }
+    Local[] ls = locals_of(u, c.fn);
+    int li = find_local(ls, name, t);
+    if (li >= 0) {
+        Res r = res_none();
+        r.kind = 2;
+        r.local = ls[li];
+        r.fn = c.fn;
+        r.type = local_type(c, ls[li]);
+        return r;
+    }
+    if (name == "self") {
+        string st0 = self_type(u, t);
+        if (st0.len > 0) return res_builtin("self: " + st0, "The receiver of this method.", st0);
+    }
+    if (name == "Self") {
+        string st0 = self_type(u, t);
+        Ref[] ts = find_types(ty_base(st0));
+        if (ts.len > 0) return res_syms(ranked(u, ts), st0);
+    }
+    Ref[] rs = lookup_path(u, t, "", name);
+    if (rs.len > 0) {
+        // a bare constructor word stays a constructor
+        bool variants_only = sym_of(rs[0]).kind == SK::Variant;
+        if (!(variants_only && find_word(name) != null)) return res_syms(rs, sym_type(sym_of(rs[0])));
+    }
+    if (c.fn >= 0 && tparam_names(u.syms[c.fn].tparams).contains(name)) return res_builtin("type parameter " + name, "", name);
+    int holder = enclosing_kind(u, t, SK::Impl);
+    if (holder < 0) holder = enclosing_kind(u, t, SK::Struct);
+    if (holder < 0) holder = enclosing_kind(u, t, SK::Enum);
+    if (holder < 0) holder = enclosing_kind(u, t, SK::Iface);
+    if (holder >= 0 && tparam_names(u.syms[holder].tparams).contains(name)) return res_builtin("type parameter " + name, "", name);
+    Builtin? f = find_builtin_func(name);
+    if (f != null && (u.at(t + 1, "(") || name != "string")) return res_builtin(f.sig, f.doc, f.ret);
+    Builtin? w = find_word(name);
+    if (w != null) return res_builtin(w.sig, w.doc, "");
+    return res_none();
+}
+
+// two resolutions name the same thing
+bool same_target(Res a, Res b, Unit ua, Unit ub) {
+    if (a.kind != b.kind) return false;
+    if (a.kind == 2) return ua.id == ub.id && a.local.tok == b.local.tok;
+    if (a.kind != 1) return false;
+    for x in a.refs {
+        string kx = sym_key(sym_of(x));
+        for y in b.refs {
+            if (kx == sym_key(sym_of(y))) return true;
+        }
+    }
+    return false;
+}

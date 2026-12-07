@@ -1,0 +1,365 @@
+// the files the server knows about: open documents, files read from disk and the
+// standard library's declarations, plus an index of every declared name
+
+#include "std/fs.mxy"
+#include "parse.mxy"
+#include "stdstubs.mxy"
+
+struct Ref {
+    int unit;
+    int sym;
+}
+
+ref struct Store {
+    Unit[] units;
+    map[string, int] by_path;
+    map[string, Ref[]] names; // name -> its declarations, in every unit
+    map[string, Ref[]] scopes; // the last part of a scope -> what is declared in it
+    bool names_stale;
+    int gen; // goes up whenever a unit is read again
+    string[] roots; // workspace folders
+    bool scanned;
+    string moxy; // the compiler to run
+    string std_dir; // where the standard library's declarations are written for go to definition
+    map[string, string[]] dirs_cache; // a file's directory -> its project's include directories
+    bool snippets;
+    bool testing; // messages are kept in `sent` instead of written
+    bool sent_error; // the request being handled answered with an error
+    string[] sent;
+}
+
+static Store st = Store{ .units = [], .by_path = {}, .names = {}, .scopes = {}, .names_stale = true, .gen = 0, .roots = [], .scanned = false, .moxy = "moxy", .std_dir = "", .dirs_cache = {}, .snippets = false, .testing = false, .sent_error = false, .sent = [] };
+
+void store_reset() {
+    st.units = [];
+    st.by_path = {};
+    st.names = {};
+    st.scopes = {};
+    st.names_stale = true;
+    st.roots = [];
+    st.scanned = false;
+    st.dirs_cache = {};
+    st.sent = [];
+}
+
+string std_root() {
+    if (st.std_dir.len == 0) {
+        string tmp = fs::temp_dir();
+        if (tmp.ends_with("/")) tmp = tmp.slice(0, tmp.len - 1);
+        st.std_dir = "\(tmp)/moxylsp-std-\(std_stub_version())";
+    }
+    return st.std_dir;
+}
+
+Unit add_unit(string path, string uri, string text) {
+    Unit u = unit_new(path, uri, text);
+    u.id = (int)st.units.len;
+    st.units.push(u);
+    st.by_path[path] = u.id;
+    return u;
+}
+
+void reindex(Unit u, string text) {
+    // what is on disk need not be text; open documents arrive as JSON and already are
+    u.text = u.open ? text : valid_utf8(text);
+    u.rev++;
+    analyze(u);
+    for i in 0..u.syms.len { u.syms[i].unit = u.id; }
+    st.names_stale = true;
+    st.gen++;
+}
+
+Unit? unit_of_uri(string uri) {
+    string path = uri_to_path(uri);
+    if (!st.by_path.has(path)) return null;
+    return st.units[st.by_path[path]];
+}
+
+Unit open_doc(string uri, string text, int version) {
+    string path = uri_to_path(uri);
+    Unit u = st.by_path.has(path) ? st.units[st.by_path[path]] : add_unit(path, uri, text);
+    u.uri = uri;
+    u.open = true;
+    u.version = version;
+    reindex(u, text);
+    return u;
+}
+
+// a number that changes when the file does: its modification time, and its size for edits within one tick
+long long file_mtime(string path) {
+    match fs::metadata(path) {
+        Ok(m) => return m.mtime_ms * 8192 + (m.size & 8191),
+        Err(e) => return -1,
+    }
+}
+
+// a closed document goes back to what is on disk
+void close_doc(Unit u) {
+    u.open = false;
+    match fs::read_text(u.path) {
+        Ok(text) => {
+            u.mtime = file_mtime(u.path);
+            reindex(u, text);
+        }
+        Err(e) => reindex(u, ""),
+    }
+}
+
+// the unit of a file on disk, read (or read again when it changed) as needed
+Unit? load_path(string raw) {
+    string path = canon_path(raw);
+    if (st.by_path.has(path)) {
+        Unit u = st.units[st.by_path[path]];
+        if (u.open || u.is_std) return u;
+        long long m = file_mtime(path);
+        if (m == u.mtime) return u;
+        if (m < 0) {
+            u.mtime = m;
+            reindex(u, "");
+            return u;
+        }
+        match fs::read_text(path) {
+            Ok(text) => {
+                u.mtime = m;
+                reindex(u, text);
+            }
+            Err(e) => {}
+        }
+        return u;
+    }
+    if (!fs::is_file(path)) return null;
+    match fs::read_text(path) {
+        Ok(text) => {
+            Unit u = add_unit(path, path_to_uri(path), text);
+            u.mtime = file_mtime(path);
+            reindex(u, text);
+            return u;
+        }
+        Err(e) => return null,
+    }
+}
+
+// the unit of a standard library module ("std/io.mxy"), from the declarations built in
+Unit? load_std(string name) {
+    string path = "\(std_root())/\(name)";
+    if (st.by_path.has(path)) return st.units[st.by_path[path]];
+    string text = std_stub(name);
+    if (text.len == 0) return null;
+    Unit u = add_unit(path, path_to_uri(path), text);
+    u.is_std = true;
+    reindex(u, text);
+    return u;
+}
+
+// the uri to send for a unit; a standard library module is written to disk first
+string unit_uri(Unit u) {
+    if (u.is_std && !fs::is_file(u.path)) {
+        fs::mkdir_all(dir_of(u.path));
+        fs::write_text(u.path, "// Declarations of the Moxy standard library, for reference.\n// The source is in the compiler: https://github.com/moxylang/moxy/tree/main/std\n\n" + u.text);
+    }
+    return u.uri;
+}
+
+// ---- projects ----
+
+string yaml_value(string line) {
+    string v = line.trim();
+    if (v.starts_with("- ")) v = v.slice(2, v.len).trim();
+    long colon = v.find(":");
+    if (colon >= 0 && !v.starts_with("\"")) v = v.slice(colon + 1, v.len).trim();
+    if (v.len >= 2 && (v.starts_with("\"") || v.starts_with("'"))) v = v.slice(1, v.len - 1);
+    return v;
+}
+
+// the directories of a project that includes are looked up in: src, build.includes, dependencies
+string[] project_dirs(string root) {
+    string[] dirs = [join_path(root, "src")];
+    string text = fs::read_text(join_path(root, "moxy.yaml")).unwrap_or("");
+    bool in_includes = false;
+    for line in text.split("\n") {
+        string t = line.trim();
+        if (t.len == 0 || t.starts_with("#")) continue;
+        if (t.starts_with("includes:")) {
+            in_includes = true;
+            continue;
+        }
+        if (in_includes && t.starts_with("- ")) {
+            dirs.push(canon_path(join_path(root, yaml_value(t))));
+            continue;
+        }
+        in_includes = false;
+        if (t.starts_with("path:") || t.contains("{ path:") || t.contains("{path:")) {
+            long p = t.find("path:");
+            string v = t.slice(p + 5, t.len).trim();
+            long end = v.find(",");
+            if (end < 0) end = v.find("}");
+            if (end >= 0) v = v.slice(0, end).trim();
+            if (v.len >= 2 && (v.starts_with("\"") || v.starts_with("'"))) v = v.slice(1, v.len - 1);
+            string dep = canon_path(join_path(root, v));
+            dirs.push(join_path(dep, "src"));
+            dirs.push(dep);
+        }
+    }
+    for e in fs::read_dir(join_path(root, "packages")).unwrap_or([]) {
+        if (e.kind != fs::FileKind::Dir) continue;
+        dirs.push(join_path(e.path, "src"));
+        dirs.push(e.path);
+    }
+    string[] once = [];
+    for d in dirs {
+        if (!once.contains(d)) once.push(d);
+    }
+    return once;
+}
+
+string[] include_dirs(string dir) {
+    if (st.dirs_cache.has(dir)) return st.dirs_cache[dir];
+    string[] dirs = [];
+    string at = dir;
+    int depth = 0;
+    while (depth < 12) {
+        if (fs::is_file(join_path(at, "moxy.yaml"))) {
+            dirs = project_dirs(at);
+            break;
+        }
+        if (at == "/" || at == ".") break;
+        at = dir_of(at);
+        depth++;
+    }
+    st.dirs_cache[dir] = dirs;
+    return dirs;
+}
+
+// the file an include names, as the compiler looks for it: beside the including
+// file, in the project's include directories, then in the standard library
+Unit? resolve_include(Unit u, string target) {
+    if (!is_moxy_file(target)) return null;
+    if (u.is_std) return load_std(target);
+    string dir = dir_of(u.path);
+    string beside = canon_path(join_path(dir, target));
+    if (beside != u.path) {
+        Unit? found = load_path(beside);
+        if (found != null) return found;
+    }
+    for d in include_dirs(dir) {
+        string cand = canon_path(join_path(d, target));
+        if (cand == u.path) continue;
+        Unit? found = load_path(cand);
+        if (found != null) return found;
+    }
+    return load_std(target);
+}
+
+// the units a unit's includes reach, itself first
+int[] closure(Unit u) {
+    if (u.reach_gen == st.gen) return u.reach;
+    int[] out = [u.id];
+    map[int, bool] seen = { u.id: true };
+    long at = 0;
+    while (at < out.len) {
+        Unit cur = st.units[out[at]];
+        at++;
+        if (!cur.deps_done) {
+            string[] deps = [];
+            for inc in cur.incs {
+                Unit? d = resolve_include(cur, inc.target);
+                if (d != null) deps.push(d.path);
+            }
+            cur.deps = deps;
+            cur.deps_done = true;
+        }
+        for p in cur.deps {
+            if (!st.by_path.has(p)) continue;
+            int id = st.by_path[p];
+            if (seen.has(id)) continue;
+            seen[id] = true;
+            out.push(id);
+        }
+    }
+    // reading an include may have moved the generation on
+    u.reach = out;
+    u.reach_gen = st.gen;
+    return out;
+}
+
+static string[] skip_dirs = ["build", "node_modules", "target", "dist", "packages"];
+
+// every Moxy file under the workspace folders, read once
+void scan_workspace() {
+    if (st.scanned) return;
+    st.scanned = true;
+    int count = 0;
+    for root in st.roots {
+        fs::DirEntry[] found = fs::walk(root, 12, (fs::DirEntry e) => !e.name.starts_with(".") && !(e.kind == fs::FileKind::Dir && skip_dirs.contains(e.name))).unwrap_or([]);
+        for e in found {
+            if (e.kind != fs::FileKind::File || !is_moxy_file(e.name)) continue;
+            if (count >= 4000) return;
+            load_path(e.path);
+            count++;
+        }
+    }
+}
+
+void ensure_names() {
+    scan_workspace();
+    if (!st.names_stale) return;
+    map[string, Ref[]] names = {};
+    map[string, Ref[]] scopes = {};
+    for u in st.units {
+        for i, s in u.syms {
+            if (s.kind == SK::Test) continue;
+            if (s.kind == SK::Impl) {
+                // the interfaces a type implements, under "impl Type"
+                if (s.iface.len == 0) continue;
+                string key = "impl " + last_part(type_scope("", s.name));
+                if (!names.has(key)) names[key] = [];
+                names[key].push(Ref{ .unit = u.id, .sym = (int)i });
+                continue;
+            }
+            if (!names.has(s.name)) names[s.name] = [];
+            names[s.name].push(Ref{ .unit = u.id, .sym = (int)i });
+            if (s.scope.len == 0) continue;
+            string sk = last_part(s.scope);
+            if (!scopes.has(sk)) scopes[sk] = [];
+            scopes[sk].push(Ref{ .unit = u.id, .sym = (int)i });
+        }
+    }
+    st.scopes = scopes;
+    st.names = names;
+    st.names_stale = false;
+}
+
+Ref[] named(string name) {
+    ensure_names();
+    return st.names.get_or(name, []);
+}
+
+Sym sym_of(Ref r) { return st.units[r.unit].syms[r.sym]; }
+
+// two declarations of one thing: a prototype and its definition, or the branches of an #if.
+// A method an interface declares and the methods that implement it are one thing too.
+string sym_key(Sym s) {
+    if (s.kind == SK::Method && s.iface.len > 0) {
+        string iface = s.iface;
+        long lt = iface.find("<");
+        if (lt > 0) iface = iface.slice(0, lt);
+        return "i \(last_part(iface.trim()))::\(s.name)";
+    }
+    return "\(is_member_kind(s.kind) ? "m" : "g") \(qualify(s.scope, s.name))";
+}
+
+// the files a unit's includes reach, read again where they changed on disk
+int[] fresh_closure(Unit u) {
+    int before = st.gen;
+    for id in closure(u) {
+        Unit v = st.units[id];
+        if (!v.open && !v.is_std) load_path(v.path);
+    }
+    return st.gen == before ? u.reach : closure(u);
+}
+
+// before a request reads names: the unit's includes are loaded and the index is current
+void prepare(Unit u) {
+    closure(u);
+    ensure_names();
+}

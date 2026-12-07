@@ -1,0 +1,129 @@
+// the lexer, the declaration parser and the type reader, on their own
+
+#include "harness.mxy"
+
+Unit unit_of(string text) {
+    Unit u = unit_new("/t/a.mxy", "file:///t/a.mxy", text);
+    analyze(u);
+    return u;
+}
+
+string[] sym_lines(Unit u) {
+    string[] out = [];
+    for s in u.syms { out.push("\(s.kind) \(sym_line(s))"); }
+    return out;
+}
+
+test "tokens: punctuators, numbers and literals" {
+    Unit u = unit_of("a?.b ?? c..=1e-3 x->y >> 'c' \"s\" 0x1F 3.5f");
+    string[] texts = [];
+    for t in u.toks { texts.push(t.text); }
+    assert_eq_str(texts.join(" "), "a ?. b ?? c ..= 1e-3 x -> y > > 'c' \"s\" 0x1F 3.5f");
+}
+
+test "tokens: an interpolated string is split around its expression" {
+    Unit u = unit_of("print(\"a \\(x.len) b\")");
+    string[] texts = [];
+    for t in u.toks { texts.push(t.text); }
+    assert_eq_str(texts.join("|"), "print|(|\"a |x|.|len| b\"|)");
+    assert_eq_int(u.toks[2].link, 6);
+    assert_eq_int(u.toks[6].link, 2);
+}
+
+test "tokens: comments and directives stay out of the way" {
+    Unit u = unit_of("#include \"x.mxy\" // why\n/// doc\nint f(); /* c */\n#define N 3\n");
+    assert_eq_int(u.comments.len, 3);
+    assert_true(u.comments[1].doc);
+    assert_eq_str(u.incs[0].target, "x.mxy");
+    assert_eq_str(sym_lines(u).join("; "), "SK::Macro #define N 3; SK::Func int f()");
+}
+
+test "positions count UTF-16 units" {
+    Unit u = unit_of("string s = \"æ😀\"; int after;");
+    int t = u.n() - 2;
+    assert_eq_str(u.tx(t), "after");
+    Pos p = u.pos_of(u.toks[t].start);
+    assert_eq_int(p.ch, 22);
+    assert_eq_int(u.offset_of(0, 22), u.toks[t].start);
+}
+
+test "declarations: functions, generics and variables" {
+    Unit u = unit_of("static int counter = 0;\nT first<T: Ord>(T[] xs) { return xs[0]; }\nasync Result<string> load(string path, map[string, int] m);\nchar *names[4], *other;\nint (*cmp)(const void *, const void *);\n");
+    string[] want = ["SK::Var static int counter", "SK::Func T first<T: Ord>(T[] xs)", "SK::Func async Result<string> load(string path, map[string, int] m)", "SK::Var char * names", "SK::Var char * other", "SK::Var int (*)(const void *, const void *) cmp"];
+    assert_eq_str(sym_lines(u).join("\n"), want.join("\n"));
+}
+
+test "declarations: structs, enums and their members" {
+    Unit u = unit_of("ref struct Node { string name; weak Node? up; Node[] kids; }\nenum Shape { Circle(double r), Empty }\nenum Mode { READ = 1, WRITE };\ntypedef struct { int x, y; } P;\nstruct Pair<A, B> { A a; B b; }\n");
+    string[] got = sym_lines(u);
+    assert_has(got, "SK::Struct ref struct Node");
+    assert_has(got, "SK::Field weak Node? up");
+    assert_has(got, "SK::Variant Shape::Circle(double r)");
+    assert_has(got, "SK::Variant Shape::Empty");
+    assert_has(got, "SK::Enum enum Mode");
+    for s in u.syms {
+        // READ and WRITE are global constants: Mode is a C enum
+        if (s.name == "WRITE") assert_eq_str(s.scope, "");
+    }
+    assert_has(got, "SK::Const WRITE");
+    assert_has(got, "SK::Struct struct P");
+    assert_has(got, "SK::Field int y");
+    assert_has(got, "SK::Struct struct Pair<A, B>");
+}
+
+test "declarations: namespaces, impls, interfaces, actors and tests" {
+    Unit u = unit_of("namespace geo::flat {\n  struct V { int x; }\n  impl V { static V zero() { return V{ .x = 0 }; } int get() { return self.x; } }\n}\ninterface Show<T> { string show(); string twice() { return self.show(); } }\nimpl<T: Eq> Show<T> for Pair<T, T> { string show() { return \"\"; } }\nactor Tally { long n; void add(long k) { self.n += k; } }\ntest \"it works\" { assert(true); }\nusing geo::flat;\n");
+    string[] got = sym_lines(u);
+    assert_has(got, "SK::Ns namespace geo");
+    assert_has(got, "SK::Ns namespace geo::flat");
+    assert_has(got, "SK::Struct struct geo::flat::V");
+    assert_has(got, "SK::Method static V zero()");
+    assert_has(got, "SK::Iface interface Show<T>");
+    assert_has(got, "SK::Impl impl<T: Eq> Show<T> for Pair<T, T>");
+    assert_has(got, "SK::Actor actor Tally");
+    assert_has(got, "SK::Field long n");
+    assert_has(got, "SK::Test test \"it works\"");
+    assert_eq_str(u.usings.join(","), "geo::flat");
+    for s in u.syms {
+        if (s.name == "get") assert_eq_str(s.scope, "geo::flat::V");
+    }
+}
+
+test "declarations: half-written code does not stop the parser" {
+    Unit u = unit_of("struct A { int x;\nvoid f( {\nint g() { return 1; }\nenum E { X,\n");
+    assert_true(u.syms.len > 0);
+    Unit v = unit_of("}}}} ))) int ok() { return 1; }");
+    assert_has(sym_lines(v), "SK::Func int ok()");
+}
+
+test "doc comments: ///, /** */ and plain // above a declaration" {
+    Unit u = unit_of("/// Adds.\n/// Twice.\nint add();\n\n/**\n * Block.\n */\nint sub();\n\n// plain\nint mul();\n\n// far away\n\nint div2();\nint x; // trailing\nint y;\n");
+    string[] docs = [];
+    for s in u.syms { docs.push(doc_above(u, u.toks[s.from].start)); }
+    assert_eq_str(docs.join("|"), "Adds.\nTwice.|Block.|plain|||");
+}
+
+test "types: parts, substitution and kinds" {
+    assert_eq_str(ty_args("map[string, Pair<int, long>]").join("|"), "string|Pair<int, long>");
+    assert_eq_str(ty_args("Result<fn(int) -> int, E>").join("|"), "fn(int) -> int|E");
+    assert_eq_str(ty_base("geo::Pair<int, long>"), "geo::Pair");
+    assert_eq_str(ty_core("const Node? *"), "Node");
+    assert_eq_str(ty_subst("map[K, T[]]", ["T", "K"], ["int", "string"]), "map[string, int[]]");
+    assert_eq_str(tparam_names("<A, B: Ord + Eq>").join(","), "A,B");
+    assert_eq_str(ty_kind("Result<long>").e, "string");
+    assert_eq_str(ty_kind("int[..]").kind, "slice");
+    assert_eq_str(ty_kind("unsigned long").kind, "int");
+    assert_eq_str(fn_ret("fn(int, string) -> bool"), "bool");
+    assert_eq_str(index_type("map[string, Point]", false), "Point");
+    assert_eq_str(index_type("int[]", true), "int[..]");
+}
+
+test "paths and URIs" {
+    assert_eq_str(uri_to_path("file:///a/b%20c/d.mxy"), "/a/b c/d.mxy");
+    assert_eq_str(path_to_uri("/a/b c/d.mxy"), "file:///a/b%20c/d.mxy");
+    assert_eq_str(canon_path("/a/./b/../c//d"), "/a/c/d");
+    assert_eq_str(valid_utf8("ok æ"), "ok æ");
+    assert_eq_str(valid_utf8("æ".slice(0, 1) + "x"), "?x");
+    assert_true(fuzzy_match("pa", "parse_age"));
+    assert_false(fuzzy_match("zz", "parse_age"));
+}

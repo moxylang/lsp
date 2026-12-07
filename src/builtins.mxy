@@ -1,0 +1,183 @@
+// what the language provides without a declaration: methods of the built-in
+// types, built-in functions, and the words of the language
+
+// `on` is the kind of receiver: string, list, slice, map, result, future, chan, int.
+// In `ret`, T is the element (or the receiver itself for int), K and V a map's
+// types, and E a Result's error.
+struct Builtin {
+    string on;
+    string name;
+    string sig;
+    string ret;
+    string doc;
+}
+
+Builtin bi(string on, string name, string sig, string ret, string doc) { return Builtin{ .on = on, .name = name, .sig = sig, .ret = ret, .doc = doc }; }
+
+static Builtin[] builtin_methods = [
+    bi("string", "len", "long len", "long", "Length in bytes."),
+    bi("string", "is_empty", "bool is_empty()", "bool", "True when the string has no bytes."),
+    bi("string", "contains", "bool contains(string t)", "bool", "True when `t` occurs in the string."),
+    bi("string", "starts_with", "bool starts_with(string t)", "bool", "True when the string begins with `t`."),
+    bi("string", "ends_with", "bool ends_with(string t)", "bool", "True when the string ends with `t`."),
+    bi("string", "find", "long find(string t)", "long", "The index of the first `t`, or -1."),
+    bi("string", "slice", "string slice(long a, long b)", "string", "The bytes from `a` up to, not including, `b`."),
+    bi("string", "split", "string[] split(string sep)", "string[]", "The pieces between each `sep`."),
+    bi("string", "lines", "string[] lines()", "string[]", "The lines of the string."),
+    bi("string", "trim", "string trim()", "string", "Without leading and trailing whitespace."),
+    bi("string", "upper", "string upper()", "string", "In upper case."),
+    bi("string", "lower", "string lower()", "string", "In lower case."),
+    bi("string", "replace", "string replace(string a, string b)", "string", "Every `a` replaced by `b`."),
+    bi("string", "repeat", "string repeat(long n)", "string", "The string `n` times over."),
+    bi("string", "chars", "char[] chars()", "char[]", "The bytes as a list."),
+    bi("string", "at", "char at(long i)", "char", "The byte at `i`; panics when out of range."),
+    bi("string", "to_int", "Result<long> to_int()", "Result<long>", "The string as an integer, or an error."),
+    bi("string", "to_float", "Result<double> to_float()", "Result<double>", "The string as a number, or an error."),
+    bi("list", "len", "long len", "long", "The number of elements."),
+    bi("list", "is_empty", "bool is_empty()", "bool", "True when the list has no elements."),
+    bi("list", "push", "void push(T x)", "void", "Adds `x` at the end."),
+    bi("list", "insert", "void insert(long i, T x)", "void", "Puts `x` at index `i`."),
+    bi("list", "pop", "T pop()", "T", "Removes and returns the last element; panics when empty."),
+    bi("list", "remove", "T remove(long i)", "T", "Removes and returns the element at `i`."),
+    bi("list", "clear", "void clear()", "void", "Removes every element."),
+    bi("list", "reverse", "void reverse()", "void", "Reverses the list in place."),
+    bi("list", "sort", "void sort()", "void", "Sorts in place; the element type must implement `Ord`."),
+    bi("list", "contains", "bool contains(T x)", "bool", "True when an element equals `x`."),
+    bi("list", "index_of", "long index_of(T x)", "long", "The index of the first element equal to `x`, or -1."),
+    bi("list", "first", "T first()", "T", "The first element; panics when empty."),
+    bi("list", "last", "T last()", "T", "The last element; panics when empty."),
+    bi("list", "slice", "T[] slice(long a, long b)", "T[]", "A new list of the elements from `a` up to, not including, `b`."),
+    bi("list", "join", "string join(string sep)", "string", "The formatted elements with `sep` between them."),
+    bi("list", "map", "U[] map(fn(T) -> U f)", "", "A new list of `f` applied to each element."),
+    bi("list", "filter", "T[] filter(fn(T) -> bool f)", "T[]", "A new list of the elements `f` accepts."),
+    bi("list", "each", "void each(fn(T) f)", "void", "Calls `f` with each element."),
+    bi("list", "par_map", "U[] par_map(fn(T) -> U f)", "", "Like `map`, on the thread pool."),
+    bi("slice", "len", "long len", "long", "The number of elements viewed."),
+    bi("slice", "is_empty", "bool is_empty()", "bool", "True when the view has no elements."),
+    bi("slice", "to_list", "T[] to_list()", "T[]", "A new list holding copies of the elements."),
+    bi("slice", "contains", "bool contains(T x)", "bool", "True when an element equals `x`."),
+    bi("slice", "index_of", "long index_of(T x)", "long", "The index of the first element equal to `x`, or -1."),
+    bi("slice", "sort", "void sort()", "void", "Sorts the viewed elements in place."),
+    bi("map", "len", "long len", "long", "The number of entries."),
+    bi("map", "is_empty", "bool is_empty()", "bool", "True when the map has no entries."),
+    bi("map", "set", "void set(K k, V v)", "void", "Inserts or replaces the value for `k`."),
+    bi("map", "get", "V get(K k)", "V", "The value for `k`; panics when it is missing."),
+    bi("map", "get_or", "V get_or(K k, V fallback)", "V", "The value for `k`, or `fallback` when it is missing."),
+    bi("map", "has", "bool has(K k)", "bool", "True when `k` has a value."),
+    bi("map", "remove", "bool remove(K k)", "bool", "Removes `k`; true when it was there."),
+    bi("map", "keys", "K[] keys()", "K[]", "The keys, in insertion order."),
+    bi("map", "values", "V[] values()", "V[]", "The values, in insertion order."),
+    bi("map", "clear", "void clear()", "void", "Removes every entry."),
+    bi("result", "is_ok", "bool is_ok()", "bool", "True for `Ok`."),
+    bi("result", "is_err", "bool is_err()", "bool", "True for `Err`."),
+    bi("result", "unwrap", "T unwrap()", "T", "The `Ok` value; panics with the error on `Err`."),
+    bi("result", "unwrap_or", "T unwrap_or(T fallback)", "T", "The `Ok` value, or `fallback` on `Err`."),
+    bi("result", "error", "E error()", "E", "The error; a zero value on `Ok`."),
+    bi("future", "timeout", "Future<T?> timeout(long ms)", "Future<T?>", "The result, or null (and the work cancelled) when it runs longer than `ms`."),
+    bi("future", "result", "Future<Result<T>> result()", "Future<Result<T>>", "The result, with a panic in the task as `Err`."),
+    bi("chan", "send", "void send(T v)", "void", "Sends `v`, waiting for room or a receiver."),
+    bi("chan", "recv", "T? recv()", "T?", "The next value, or null once the channel is closed and empty."),
+    bi("chan", "close", "void close()", "void", "Closes the channel."),
+    bi("int", "wrapping_add", "T wrapping_add(T y)", "T", "The sum modulo 2^bits."),
+    bi("int", "wrapping_sub", "T wrapping_sub(T y)", "T", "The difference modulo 2^bits."),
+    bi("int", "wrapping_mul", "T wrapping_mul(T y)", "T", "The product modulo 2^bits."),
+    bi("int", "saturating_add", "T saturating_add(T y)", "T", "The sum clamped to the type's range."),
+    bi("int", "saturating_sub", "T saturating_sub(T y)", "T", "The difference clamped to the type's range."),
+    bi("int", "saturating_mul", "T saturating_mul(T y)", "T", "The product clamped to the type's range."),
+    bi("int", "checked_add", "T? checked_add(T y)", "T?", "The sum, or null when it does not fit."),
+    bi("int", "checked_sub", "T? checked_sub(T y)", "T?", "The difference, or null when it does not fit."),
+    bi("int", "checked_mul", "T? checked_mul(T y)", "T?", "The product, or null when it does not fit.")
+];
+
+static Builtin[] builtin_funcs = [
+    bi("", "print", "void print(values...)", "void", "Prints the values separated by spaces, then a newline."),
+    bi("", "assert", "void assert(bool cond, string message)", "void", "Stops with the condition, both sides of a comparison and the message when `cond` is false. The message is optional."),
+    bi("", "panic", "void panic(string message)", "void", "Stops the program with the message and exit code 101."),
+    bi("", "string", "string string(value)", "string", "Formats any value as a string; copies a C `char *`."),
+    bi("", "cancelled", "bool cancelled()", "bool", "True once the running task's Future has been dropped or cancelled."),
+    bi("", "all", "Future<T[]> all(Future<T>[] fs)", "", "Waits for every future and gives their results in order."),
+    bi("", "race", "Future<T> race(Future<T>[] fs)", "", "The first future to finish; the others are cancelled.")
+];
+
+// the words Moxy adds to C, with what they mean
+static Builtin[] moxy_words = [
+    bi("", "match", "match value { pattern => statement, ... }", "", "Branches on an enum, Result, optional, struct, number, char, string or bool. Must cover every case or have a `_ =>` arm."),
+    bi("", "defer", "defer statement;", "", "Runs the statement when the enclosing block ends, however it ends."),
+    bi("", "await", "await future", "", "Waits for a `Future<T>` and gives its `T`."),
+    bi("", "async", "async T name(params) { ... }", "", "A function whose call runs on the calling thread until it first waits, then returns a `Future<T>`."),
+    bi("", "namespace", "namespace name { ... }", "", "Groups declarations under `name::`."),
+    bi("", "using", "using name;", "", "Brings a namespace's names into scope."),
+    bi("", "ref", "ref struct Name { ... }", "", "A shared, reference-counted object; `shared ref struct` may cross threads."),
+    bi("", "shared", "shared ref struct Name { ... }", "", "A ref struct that tasks may share; its fields are written inside `lock (x) { ... }`."),
+    bi("", "weak", "weak T? field;", "", "A field that does not keep its object alive; it reads as null once the object is gone."),
+    bi("", "unowned", "unowned T field;", "", "A back-pointer with no bookkeeping, for an object known to outlive the holder."),
+    bi("", "strong", "strong T field;", "", "An owning field the cycle check leaves alone."),
+    bi("", "atomic", "atomic long field;", "", "A field of a shared ref struct read and written without a lock."),
+    bi("", "fn", "fn(A, B) -> R", "", "The type of a closure. Without `->` it returns void."),
+    bi("", "map", "map[K, V]", "", "A hash map that remembers insertion order, with value semantics."),
+    bi("", "Result", "Result<T, E>", "", "An `Ok(T)` or an `Err(E)`; `Result<T>` is `Result<T, string>`."),
+    bi("", "Future", "Future<T>", "", "The handle of work that finishes later; `await` gives its `T`."),
+    bi("", "chan", "chan<T>(capacity)", "", "A queue that passes values between tasks."),
+    bi("", "select", "select { v = c.recv() => ..., timeout(ms) => ..., default => ... }", "", "Waits on several channel operations and runs the first that is ready."),
+    bi("", "lock", "lock (x) { ... }", "", "Holds the lock of a shared ref struct while the block runs."),
+    bi("", "gate", "gate { ... }", "", "Every value made while the block runs comes from an arena freed at its closing brace."),
+    bi("", "spawn", "spawn { ... }", "", "Runs the block on the thread pool and gives a `Future` of its value."),
+    bi("", "parallel", "parallel for i in a..b { ... }", "", "Runs the loop's iterations on the thread pool."),
+    bi("", "impl", "impl Type { ... }  /  impl Iface for Type { ... }", "", "Adds methods to a type, or implements an interface for it."),
+    bi("", "interface", "interface Name { ... }", "", "Lists methods a type can provide; a method with a body is a default."),
+    bi("", "actor", "actor Name { fields; methods }", "", "A reference type whose fields only its own methods touch, one message at a time."),
+    bi("", "dyn", "dyn Iface", "", "A value of any type that implements the interface, dispatched at run time."),
+    bi("", "self", "self", "", "The receiver inside a method."),
+    bi("", "Self", "Self", "", "The implementing type inside an `impl` or `interface` block."),
+    bi("", "Ok", "Ok(value)", "", "The success case of a `Result`."),
+    bi("", "Err", "Err(error)", "", "The failure case of a `Result`."),
+    bi("", "Some", "Some(value)", "", "An optional that holds a value."),
+    bi("", "None", "None", "", "An optional without a value: `null`."),
+    bi("", "test", "test \"name\" { ... }", "", "A test block, run by `moxy test` and left out of builds."),
+    bi("", "in", "for x in collection { ... }", "", "Iterates a range, list, slice, map, string, channel or C array.")
+];
+
+static string[] c_words = ["auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool", "string", "true", "false", "null", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64"];
+
+struct Snippet {
+    string label;
+    string body;
+    string doc;
+}
+
+Snippet snip(string label, string body, string doc) { return Snippet{ .label = label, .body = body, .doc = doc }; }
+
+static Snippet[] snippets = [
+    snip("for in", "for ${1:x} in ${2:items} {\n\t$0\n}", "Loop over a collection or range"),
+    snip("for range", "for ${1:i} in 0..${2:n} {\n\t$0\n}", "Loop over a range"),
+    snip("match", "match ${1:value} {\n\t${2:pattern} => $0,\n\t_ => {},\n}", "Pattern match"),
+    snip("match result", "match ${1:result} {\n\tOk(${2:v}) => $0,\n\tErr(${3:e}) => {},\n}", "Match on a Result"),
+    snip("struct", "struct ${1:Name} {\n\t$0\n}", "Struct definition"),
+    snip("ref struct", "ref struct ${1:Name} {\n\t$0\n}", "Shared object definition"),
+    snip("enum", "enum ${1:Name} {\n\t$0\n}", "Enum definition"),
+    snip("impl", "impl ${1:Type} {\n\t$0\n}", "Methods for a type"),
+    snip("interface", "interface ${1:Name} {\n\t$0\n}", "Interface definition"),
+    snip("main", "void main() {\n\t$0\n}", "Program entry point"),
+    snip("test", "test \"${1:name}\" {\n\t$0\n}", "Test block")
+];
+
+Builtin? find_builtin_method(string on, string name) {
+    for b in builtin_methods {
+        if (b.on == on && b.name == name) return b;
+    }
+    return null;
+}
+
+Builtin? find_builtin_func(string name) {
+    for b in builtin_funcs {
+        if (b.name == name) return b;
+    }
+    return null;
+}
+
+Builtin? find_word(string name) {
+    for b in moxy_words {
+        if (b.name == name) return b;
+    }
+    return null;
+}

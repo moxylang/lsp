@@ -1,0 +1,126 @@
+// how a declaration is shown: one line of code for lists, a block for hover
+
+#include "store.mxy"
+
+string sym_line(Sym s) {
+    string head = s.head.len > 0 ? s.head + " " : "";
+    match s.kind {
+        SK::Func => return "\(head)\(s.type) \(qualify(s.scope, s.name))\(s.tparams)(\(s.params))",
+        SK::Method => return "\(head)\(s.type) \(s.name)\(s.tparams)(\(s.params))",
+        SK::Struct => return "\(head.replace("typedef ", ""))struct \(qualify(s.scope, s.name))\(s.tparams)",
+        SK::Union => return "union \(qualify(s.scope, s.name))",
+        SK::Enum => return "enum \(qualify(s.scope, s.name))\(s.tparams)",
+        SK::Variant => return s.callable ? "\(s.scope)::\(s.name)(\(s.params))" : "\(s.scope)::\(s.name)",
+        SK::Const => return "\(s.name)",
+        SK::Field => return "\(head)\(s.type) \(s.name)",
+        SK::Iface => return "interface \(qualify(s.scope, s.name))\(s.tparams)",
+        SK::Actor => return "actor \(qualify(s.scope, s.name))",
+        SK::Alias => return "typedef \(s.type)",
+        SK::Var => return "\(head)\(s.type) \(qualify(s.scope, s.name))",
+        SK::Macro => return s.callable ? "#define \(s.name)(\(s.params)) \(s.type)" : "#define \(s.name) \(s.type)",
+        SK::Ns => return "namespace \(qualify(s.scope, s.name))",
+        SK::Test => return "test \"\(s.name)\"",
+        SK::Impl => return s.iface.len > 0 ? "impl\(s.tparams) \(s.iface) for \(s.name)" : "impl\(s.tparams) \(s.name)",
+    }
+}
+
+// a type with its members: struct fields, enum variants, interface methods
+string sym_block(Unit u, int index) {
+    Sym s = u.syms[index];
+    string line = sym_line(s);
+    bool holds = s.kind == SK::Struct || s.kind == SK::Union || s.kind == SK::Enum || s.kind == SK::Iface || s.kind == SK::Actor;
+    if (!holds) return line;
+    string[] members = [];
+    string sep = s.kind == SK::Enum ? "," : ";";
+    for k in(index + 1)..u.syms.len {
+        Sym m = u.syms[k];
+        if (m.from > s.to) break;
+        if (m.kind == SK::Variant) members.push(m.callable ? "    \(m.name)(\(m.params))" : "    \(m.name)");
+        else if (m.kind == SK::Const) members.push("    \(m.name)");
+        else if (m.kind == SK::Field || m.kind == SK::Method) members.push("    " + sym_line(m));
+        if (members.len >= 16) {
+            members.push("    ...");
+            break;
+        }
+    }
+    if (members.len == 0) return line;
+    string body = "";
+    for i, m in members { body += m + (m.ends_with("...") || (s.kind == SK::Enum && i == members.len - 1) ? "\n" : sep + "\n"); }
+    return "\(line) {\n\(body)}";
+}
+
+// a path as the user knows it: relative to a workspace folder when it is inside one
+string short_path(Unit u) {
+    if (u.is_std) return "std/" + base_of(u.path);
+    for root in st.roots {
+        if (u.path.starts_with(root + "/")) return u.path.slice(root.len + 1, u.path.len);
+    }
+    return base_of(u.path);
+}
+
+string sym_doc(Ref r) {
+    Unit u = st.units[r.unit];
+    Sym s = u.syms[r.sym];
+    int at = s.kind == SK::Macro ? u.toks[s.tok].start : u.toks[s.from].start;
+    return doc_above(u, at);
+}
+
+string code_block(string code) { return "```moxy\n\(code)\n```"; }
+
+// the hover text of a declaration, as seen from unit `from`
+string sym_hover(Ref r, Unit from) {
+    Unit u = st.units[r.unit];
+    Sym s = u.syms[r.sym];
+    string out = code_block(sym_block(u, r.sym));
+    string doc = sym_doc(r);
+    if (doc.len > 0) out += "\n\n" + doc;
+    string[] notes = [];
+    if (is_member_kind(s.kind) && s.scope.len > 0 && s.kind != SK::Variant) notes.push("\(s.kind == SK::Field ? "Field" : "Method") of `\(s.scope)`" + (s.iface.len > 0 && last_part(s.iface) != last_part(s.scope) ? ", for `\(s.iface)`" : ""));
+    if (s.kind == SK::Const && s.type.len > 0 && s.type != "int") notes.push("Constant of `enum \(s.type)`");
+    if (u.id != from.id) notes.push("Declared in `\(short_path(u))`");
+    if (notes.len > 0) out += "\n\n" + notes.join(" · ");
+    return out;
+}
+
+// LSP SymbolKind and CompletionItemKind for a declaration
+int symbol_kind(Sym s) {
+    match s.kind {
+        SK::Func => return 12,
+        SK::Method => return 6,
+        SK::Struct => return 23,
+        SK::Union => return 23,
+        SK::Enum => return 10,
+        SK::Variant => return 22,
+        SK::Const => return 22,
+        SK::Field => return 8,
+        SK::Iface => return 11,
+        SK::Actor => return 5,
+        SK::Alias => return 5,
+        SK::Var => return 13,
+        SK::Macro => return 14,
+        SK::Ns => return 3,
+        SK::Test => return 12,
+        SK::Impl => return 19,
+    }
+}
+
+int completion_kind(Sym s) {
+    match s.kind {
+        SK::Func => return 3,
+        SK::Method => return 2,
+        SK::Struct => return 22,
+        SK::Union => return 22,
+        SK::Enum => return 13,
+        SK::Variant => return 20,
+        SK::Const => return 20,
+        SK::Field => return 5,
+        SK::Iface => return 8,
+        SK::Actor => return 7,
+        SK::Alias => return 7,
+        SK::Var => return 6,
+        SK::Macro => return 21,
+        SK::Ns => return 9,
+        SK::Test => return 3,
+        SK::Impl => return 7,
+    }
+}

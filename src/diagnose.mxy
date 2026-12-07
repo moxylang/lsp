@@ -1,0 +1,371 @@
+// what needs the compiler: diagnostics (`moxy lint`, which also checks), the types
+// of `auto` locals (`moxy check --types`) and formatting (`moxy fmt`)
+
+#include "std/process.mxy"
+#include "std/fs.mxy"
+#include "rpc.mxy"
+
+extern char *realpath(const char *path, char *resolved);
+
+// A file is checked as part of the program that includes it, since a module need
+// not stand on its own. The program is checked from a mirror of its files in the
+// temporary directory, holding the editor's unsaved text, so nothing is written
+// into the project.
+
+ref struct Mirror {
+    string dir;
+    map[string, string] written; // mirror path -> which text of which unit is there
+    int seq;
+}
+
+static Mirror mirror = Mirror{ .dir = "", .written = {}, .seq = 0 };
+
+string mirror_root() {
+    if (mirror.dir.len == 0) {
+        string tmp = fs::temp_dir();
+        if (tmp.ends_with("/")) tmp = tmp.slice(0, tmp.len - 1);
+        mirror.dir = "\(tmp)/moxylsp-\(process::id())";
+        // the compiler reports files by their real path, so the mirror is known by its own
+        fs::mkdir_all(mirror.dir);
+        char *real = realpath(mirror.dir, NULL);
+        if (real != NULL) {
+            mirror.dir = string(real);
+            free(real);
+        }
+    }
+    return mirror.dir;
+}
+
+void mirror_remove() {
+    if (mirror.dir.len > 0) fs::remove_all(mirror.dir);
+    mirror.written = {};
+}
+
+// where a unit's text goes in the mirror: its own path, under the mirror's root
+string mirror_path(Unit u) {
+    if (u.path.starts_with("/")) return mirror_root() + u.path;
+    string name = "";
+    for c in u.path {
+        name += word_char((int)(u8)c) || c == '.' ? string(c) : "_";
+    }
+    return "\(mirror_root())/untitled/\(name)\(is_moxy_file(name) ? "" : ".mxy")";
+}
+
+bool has_main(Unit u) {
+    for s in u.syms {
+        if (s.kind == SK::Func && s.name == "main" && s.scope.len == 0) return true;
+    }
+    return u.script;
+}
+
+// the unit whose check covers `u`: a program that includes it, or u itself
+Unit root_of(Unit u) {
+    if (has_main(u)) return u;
+    scan_workspace();
+    int best = -1;
+    int best_score = 0;
+    for n in 0..st.units.len {
+        Unit w = st.units[n];
+        if (w.is_std || w.id == u.id || !closure(w).contains(u.id)) continue;
+        // a program beats a module, and one in the same directory beats one elsewhere
+        int score = 1 + (has_main(w) ? 4 : 0) + (dir_of(w.path) == dir_of(u.path) ? 2 : 0) + (w.open ? 1 : 0);
+        if (score > best_score || (score == best_score && best >= 0 && w.path.len < st.units[best].path.len)) {
+            best = (int)n;
+            best_score = score;
+        }
+    }
+    return best >= 0 ? st.units[best] : u;
+}
+
+// the mirror holds the current text of every file the program is made of; the arguments for the compiler come back:
+// an empty file in each include directory (a checked file's directory is searched for includes), then the program
+string[] mirror_program(Unit root) {
+    string[] args = [];
+    for d in include_dirs(dir_of(root.path)) {
+        string holder = "\(mirror_root())\(d)/.moxylsp_include.mxy";
+        if (!mirror.written.has(holder)) {
+            fs::mkdir_all(dir_of(holder));
+            if (fs::write_text(holder, "").is_ok()) mirror.written[holder] = "-";
+        }
+        if (mirror.written.has(holder)) args.push(holder);
+    }
+    for id in closure(root) {
+        Unit v = st.units[id];
+        if (v.is_std) continue;
+        string target = mirror_path(v);
+        string stamp = "\(v.id):\(v.rev)";
+        if (mirror.written.get_or(target, "") == stamp) continue;
+        fs::mkdir_all(dir_of(target));
+        if (fs::write_text(target, v.text).is_ok()) mirror.written[target] = stamp;
+    }
+    args.push(mirror_path(root));
+    return args;
+}
+
+struct Ran {
+    bool started;
+    bool ok;
+    string out;
+}
+
+// with MOXYLSP_LOG set to a file, every compiler run and what it printed is appended there
+void log_run(string[] args, string out) {
+    string? path = process::env_get("MOXYLSP_LOG");
+    if (path == null) return;
+    fs::append_text(path, "$ \(st.moxy) \(args.join(" "))\n\(out)\n");
+}
+
+// the compiler's output, stdout and stderr together, without color
+Ran run_moxy(string[] args) {
+    if (st.moxy.len == 0) return Ran{ .started = false, .ok = false, .out = "" };
+    process::Command c = process::Command::new(st.moxy).args(args).stderr_is(process::Stdio::ToStdout).setenv("NO_COLOR", "1");
+    match c.output() {
+        Ok(o) => {
+            log_run(args, o.out);
+            return Ran{ .started = true, .ok = o.status.success(), .out = valid_utf8(o.out) };
+        }
+        Err(e) => {
+            log_run(args, "cannot run it: \(e)");
+            return Ran{ .started = false, .ok = false, .out = "" };
+        }
+    }
+}
+
+// one diagnostic of the compiler's report, as it is read
+struct Rec {
+    bool open;
+    int severity; // 1 error, 2 warning, 3 note
+    string code;
+    string msg;
+    string help;
+    int line;
+    int col;
+    int span;
+    bool located;
+    string path; // the file it points into
+}
+
+Rec rec_new() { return Rec{ .open = false, .severity = 0, .code = "", .msg = "", .help = "", .line = 0, .col = 0, .span = 0, .located = false, .path = "" }; }
+
+// "error[E0412]: message", "warning: message", "note: message"; severity 0 when the line is not a header
+Rec read_header(string line) {
+    Rec r = rec_new();
+    string[] kinds = ["error", "warning", "note"];
+    for k, kind in kinds {
+        if (!line.starts_with(kind)) continue;
+        long p = kind.len;
+        if (byte_at(line, p) == '[') {
+            long end = line.find("]");
+            if (end < 0 || end > p + 12) return r;
+            r.code = line.slice(p + 1, end);
+            p = end + 1;
+        }
+        if (byte_at(line, p) != ':' || byte_at(line, p + 1) != ' ') return rec_new();
+        r.open = true;
+        r.severity = (int)k + 1;
+        r.msg = line.slice(p + 2, line.len);
+        return r;
+    }
+    return r;
+}
+
+// the range of a diagnostic: its carets, or the word it points at
+Json diag_range(Unit u, Rec r) {
+    if (!r.located || r.line >= u.lines.len) return jrange(u, 0, 0);
+    int len = (int)u.text.len;
+    int a = u.lines[r.line] + r.col;
+    int eol = u.lines[r.line];
+    while (eol < len && u.text[eol] != '\n') eol++;
+    if (a > eol) a = eol;
+    int b = a + (r.span > 0 ? r.span : 1);
+    if (r.span <= 1) {
+        int w = a;
+        while (w < eol && word_char(byte_at(u.text, w))) w++;
+        if (w > b) b = w;
+    }
+    if (b > eol) b = eol;
+    if (b < a) b = a;
+    return jrange(u, a, b);
+}
+
+string code_href(string code) { return "https://github.com/moxylang/moxy/blob/main/docs/errors.md#" + code.lower(); }
+
+// the diagnostics of one compiler run, by the file each is in
+ref struct Report {
+    map[string, Json[]] by_path;
+    Rec cur;
+    string last; // the file of the diagnostic before, for the notes that follow it
+    string fallback; // where a diagnostic without a location goes
+}
+
+void flush_rec(Report rep) {
+    Rec r = rep.cur;
+    rep.cur = rec_new();
+    if (!r.open) return;
+    string path = r.located ? r.path : rep.fallback;
+    if (!st.by_path.has(unmirrored(path))) return;
+    Unit u = st.units[st.by_path[unmirrored(path)]];
+    if (r.severity == 3) {
+        // a note points at related code: it joins the diagnostic before it
+        if (!r.located || !rep.by_path.has(rep.last) || rep.by_path[rep.last].len == 0) return;
+        long at = rep.by_path[rep.last].len - 1;
+        map[string, Json] m = rep.by_path[rep.last][at].as_obj() ?? {};
+        Json[] related = jarr(m.get_or("relatedInformation", ja([])));
+        related.push(jo({ "location": jo({ "uri": js(u.uri), "range": diag_range(u, r) }), "message": js(r.msg) }));
+        m["relatedInformation"] = ja(related);
+        rep.by_path[rep.last][at] = jo(m);
+        return;
+    }
+    map[string, Json] d = { "range": diag_range(u, r), "severity": ji(r.severity), "source": js("moxy") };
+    if (r.code.len > 0) {
+        d["code"] = js(r.code);
+        d["codeDescription"] = jo({ "href": js(code_href(r.code)) });
+    }
+    d["message"] = js(r.help.len > 0 ? "\(r.msg)\nhelp: \(r.help)" : r.msg);
+    if (r.msg.starts_with("unused ")) d["tags"] = ja([ji(1)]);
+    if (!rep.by_path.has(path)) rep.by_path[path] = [];
+    rep.by_path[path].push(jo(d));
+    rep.last = path;
+}
+
+// the carets under a source line: "  |     ^^^^^"
+int caret_span(string line) {
+    long bar = line.find("|");
+    if (bar < 0) return 0;
+    int n = 0;
+    for i in(bar + 1)..line.len {
+        if (line[i] == '^') n++;
+        else if (line[i] != ' ') return 0;
+    }
+    return n;
+}
+
+// a mirror path as the real path it stands for
+string unmirrored(string path) {
+    string p = canon_path(path);
+    string root = mirror_root();
+    if (!p.starts_with(root + "/")) return p;
+    string rest = p.slice(root.len, p.len);
+    if (!rest.starts_with("/untitled/")) return rest;
+    for u in st.units {
+        if (!u.path.starts_with("/") && mirror_path(u) == p) return u.path;
+    }
+    return rest;
+}
+
+// the compiler's report, sorted by mirror path
+Report read_report(string out, string fallback) {
+    Report rep = Report{ .by_path = {}, .cur = rec_new(), .last = "", .fallback = fallback };
+    for line in out.split("\n") {
+        if (line.len == 0) continue;
+        Rec h = read_header(line);
+        if (h.open) {
+            flush_rec(rep);
+            rep.cur = h;
+            continue;
+        }
+        if (!rep.cur.open) continue;
+        long arrow = line.find("--> ");
+        if (arrow >= 0 && line.slice(0, arrow).trim().len == 0) {
+            // path:line:col, from the right: a path may hold colons
+            string loc = line.slice(arrow + 4, line.len).trim();
+            long c2 = last_index(loc, ':');
+            if (c2 < 0) continue;
+            string rest = loc.slice(0, c2);
+            long c1 = last_index(rest, ':');
+            if (c1 < 0) continue;
+            int ln = lead_int(rest.slice(c1 + 1, rest.len));
+            int col = lead_int(loc.slice(c2 + 1, loc.len));
+            rep.cur.line = ln > 0 ? ln - 1 : 0;
+            rep.cur.col = col > 0 ? col - 1 : 0;
+            rep.cur.located = true;
+            rep.cur.path = canon_path(rest.slice(0, c1));
+            continue;
+        }
+        long help = line.find("= help: ");
+        if (help >= 0 && line.slice(0, help).trim().len == 0) {
+            rep.cur.help = line.slice(help + 8, line.len);
+            continue;
+        }
+        int span = caret_span(line);
+        if (span > 0) rep.cur.span = span;
+    }
+    flush_rec(rep);
+    return rep;
+}
+
+static bool warned_missing = false;
+
+void publish(Unit u, Json[] diags) {
+    map[string, Json] params = { "uri": js(u.uri), "diagnostics": ja(diags) };
+    if (u.open) params["version"] = ji(u.version);
+    notify("textDocument/publishDiagnostics", jo(params));
+}
+
+// check one program and publish what it says about each open document in it
+void run_diagnostics(Unit root) {
+    int[] reach = fresh_closure(root);
+    string[] args = ["lint"];
+    for a in mirror_program(root) { args.push(a); }
+    Ran r = run_moxy(args);
+    for id in reach { st.units[id].lint_dirty = false; }
+    if (!r.started) {
+        if (!warned_missing && st.moxy.len > 0) notify("window/showMessage", jo({ "type": ji(2), "message": js("moxylsp: cannot run the Moxy compiler '\(st.moxy)'. Install moxy or set MOXY_PATH; diagnostics and formatting are off until then.") }));
+        warned_missing = true;
+        return;
+    }
+    Report rep = read_report(r.out, mirror_path(root));
+    // a file that is not open is reported too when the program has something to say about it
+    for id in reach {
+        Unit v = st.units[id];
+        if (v.is_std) continue;
+        Json[] diags = rep.by_path.get_or(mirror_path(v), []);
+        if (v.open || diags.len > 0 || v.reported) publish(v, diags);
+        v.reported = diags.len > 0;
+    }
+}
+
+// the compiler's types for the unit's `auto` locals, asked for once per edit
+void load_auto_types(Unit u) {
+    if (u.auto_rev == u.rev) return;
+    u.auto_rev = u.rev;
+    u.auto_types = {};
+    if (st.moxy.len == 0) return;
+    string[] args = ["check", "--types"];
+    for a in mirror_program(root_of(u)) { args.push(a); }
+    Ran r = run_moxy(args);
+    string marker = mirror_path(u) + ":";
+    for line in r.out.split("\n") {
+        // type /path/file.mxy:14:10 p Point
+        if (!line.starts_with("type ")) continue;
+        long sp = line.find(marker);
+        if (sp < 0) continue;
+        string rest = line.slice(sp + marker.len, line.len);
+        string[] parts = rest.split(" ");
+        if (parts.len < 3) continue;
+        string[] lc = parts[0].split(":");
+        if (lc.len < 2) continue;
+        int ln = lead_int(lc[0]) - 1;
+        int col = lead_int(lc[1]) - 1;
+        if (ln < 0 || ln >= u.lines.len) continue;
+        u.auto_types[u.lines[ln] + col] = parts.slice(2, parts.len).join(" ");
+    }
+}
+
+// the text `moxy fmt` makes of the unit, or null when it cannot be formatted
+string? formatted(Unit u) {
+    string tmp = "\(mirror_root())/.format_\(mirror.seq).\(u.script ? "mxys" : "mxy")";
+    mirror.seq++;
+    fs::mkdir_all(mirror_root());
+    if (!fs::write_text(tmp, u.text).is_ok()) return null;
+    Ran r = run_moxy(["fmt", tmp]);
+    string? out = null;
+    if (r.started && r.ok) {
+        match fs::read_text(tmp) {
+            Ok(text) => out = text,
+            Err(e) => {}
+        }
+    }
+    fs::remove(tmp);
+    return out;
+}
